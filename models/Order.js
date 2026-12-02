@@ -25,6 +25,7 @@ const orderSchema = new mongoose.Schema({
   // Enhanced delivery tracking
   deliveryInfo: {
     assignedAt: Date,
+    readyAt: Date,
     pickedUpAt: Date,
     deliveredAt: Date,
     estimatedDeliveryTime: Date,
@@ -32,7 +33,11 @@ const orderSchema = new mongoose.Schema({
     deliveryFee: { type: Number, default: 0 },
     riderEarnings: { type: Number, default: 0 },
     distance: Number, // in km
-    trackingUrl: String
+    trackingUrl: String,
+    pickupOtp: { type: String, select: false },
+    pickupOtpGeneratedAt: Date,
+    pickupOtpVerified: { type: Boolean, default: false },
+    pickupOtpVerifiedAt: Date
   },
 
   // Real-time location tracking

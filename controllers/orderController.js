@@ -19,6 +19,7 @@ const Rider = require("../models/Rider");
 const catalogClient = require("../utils/catalogClient");
 const { createNotification, createRestaurantNotifications } = require('../utils/notificationHelper');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
+const { ensureOrderPickupOtp, stripPickupOtp } = require('../utils/pickupOtp');
 
 // Helper to emit socket events safely
 function emitSocket(io, rooms = [], event, data) {
@@ -619,13 +620,19 @@ exports.getMyOrders = async (req, res, next) => {
 
     if (status) filter.status = status;
 
-    const orders = await Order.find(filter)
+    let ordersQuery = Order.find(filter)
       .populate('customerId', 'name phone addresses')
       .populate('restaurantId', 'name images address contact coordinates')
       .populate('riderId', 'name phone vehicleNo currentLocation')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(parseInt(limit));
+
+    if (req.user.role === 'restaurant') {
+      ordersQuery = ordersQuery.select('+deliveryInfo.pickupOtp');
+    }
+
+    const orders = await ordersQuery;
 
     const total = await Order.countDocuments(filter);
 
@@ -695,6 +702,11 @@ exports.getMyOrders = async (req, res, next) => {
 
     orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
       enrichOrderTiming(orderObj);
+      if (req.user.role === 'restaurant') {
+        orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
+      } else {
+        stripPickupOtp(orderObj);
+      }
       return orderObj;
     });
 
@@ -718,11 +730,17 @@ exports.getMyOrders = async (req, res, next) => {
 exports.getOrderById = async (req, res, next) => {
   try {
     const { orderId } = req.params;
-    const order = await Order.findOne(getOrderQuery(orderId))
+    let orderQuery = Order.findOne(getOrderQuery(orderId))
       .populate('customerId', 'name phone addresses')
       .populate('restaurantId', 'name address contact images coordinates openingHours')
       .populate('riderId', 'name phone vehicleNo vehicleType currentLocation')
       .populate('items.menuItemId', 'name images category isVeg');
+
+    if (req.user.role === 'restaurant') {
+      orderQuery = orderQuery.select('+deliveryInfo.pickupOtp');
+    }
+
+    const order = await orderQuery;
 
     if (!order) return res.status(404).json({ success: false, error: "Order not found" });
 
@@ -783,6 +801,11 @@ exports.getOrderById = async (req, res, next) => {
 
     orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
     enrichOrderTiming(orderObj);
+    if (req.user.role === 'restaurant') {
+      orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
+    } else {
+      stripPickupOtp(orderObj);
+    }
     res.json({ success: true, data: orderObj });
   } catch (err) {
     next(err);
@@ -825,6 +848,7 @@ exports.updateOrderStatus = async (req, res, next) => {
     }
 
     const order = await Order.findOne(getOrderQuery(orderId))
+      .select('+deliveryInfo.pickupOtp')
       .populate('customerId', 'name phone addresses')
       .populate('restaurantId', 'name address contact images coordinates')
       .populate('riderId', 'name phone vehicleNo vehicleType currentLocation');
@@ -902,8 +926,10 @@ exports.updateOrderStatus = async (req, res, next) => {
       order.estimatedDelivery = new Date(countdownAnchor.getTime() + etaMins * 60000);
     }
 
-    if (status === 'ready_for_pickup')
+    if (status === 'ready_for_pickup') {
       order.deliveryInfo.readyAt = new Date();
+      ensureOrderPickupOtp(order);
+    }
 
     if (status === 'picked_up')
       order.deliveryInfo.pickedUpAt = new Date();
@@ -949,6 +975,7 @@ exports.updateOrderStatus = async (req, res, next) => {
     }
 
     const updatedOrder = await Order.findById(order._id)
+      .select('+deliveryInfo.pickupOtp')
       .populate('customerId', 'name phone addresses')
       .populate('restaurantId', 'name address contact images coordinates')
       .populate('riderId', 'name phone vehicleNo vehicleType currentLocation')
@@ -974,6 +1001,11 @@ exports.updateOrderStatus = async (req, res, next) => {
 
     orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
     enrichOrderTiming(orderObj);
+    if (req.user.role === 'restaurant') {
+      orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
+    } else {
+      stripPickupOtp(orderObj);
+    }
 
     const io = req.app.get('io');
     if (io) {
@@ -1191,7 +1223,7 @@ exports.assignRider = async (req, res, next) => {
       return res.status(400).json({ success: false, error: "Valid riderId is required" });
     }
 
-    const order = await Order.findOne(getOrderQuery(orderId));
+    const order = await Order.findOne(getOrderQuery(orderId)).select('+deliveryInfo.pickupOtp');
     if (!order) return res.status(404).json({ success: false, error: "Order not found" });
 
     const resolvedResId = await resolveRestaurantIdForUser(req.user);
@@ -1229,6 +1261,7 @@ exports.assignRider = async (req, res, next) => {
 
     order.deliveryInfo = order.deliveryInfo || {};
     order.deliveryInfo.assignedAt = new Date();
+    const pickupOtp = ensureOrderPickupOtp(order);
 
     await order.save();
 
@@ -1253,7 +1286,10 @@ exports.assignRider = async (req, res, next) => {
 
       io.to(`order_${order.orderId}`).emit('order_status_changed', payload);
       io.to(`user_${order.customerId}`).emit('order_status_changed', payload);
-      io.to(`restaurant_${order.restaurantId}`).emit('order_status_changed', payload);
+      io.to(`restaurant_${order.restaurantId}`).emit('order_status_changed', {
+        ...payload,
+        pickupOtp,
+      });
       io.to(`rider_${riderId}`).emit('order_status_changed', payload);
 
       emitSocket(io,
@@ -1296,10 +1332,95 @@ exports.assignRider = async (req, res, next) => {
       priority: 'medium'
     });
 
+    const orderData = order.toObject();
+    orderData.pickupOtp = pickupOtp;
+
     res.json({
       success: true,
       message: "Rider assigned",
-      data: order
+      data: orderData
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ✅ Get or Generate Pickup OTP (Restaurant Partner ONLY)
+exports.getPickupOtp = async (req, res, next) => {
+  try {
+    const { orderId } = req.params;
+    const order = await Order.findOne(getOrderQuery(orderId)).select('+deliveryInfo.pickupOtp');
+    if (!order) {
+      return res.status(404).json({ success: false, error: "Order not found" });
+    }
+
+    const resolvedResId = await resolveRestaurantIdForUser(req.user);
+    if (!resolvedResId || order.restaurantId.toString() !== resolvedResId) {
+      return res.status(403).json({ success: false, error: "Not authorized for this order" });
+    }
+
+    if (['delivered', 'cancelled'].includes(order.status)) {
+      return res.status(400).json({
+        success: false,
+        error: `Pickup OTP is unavailable for ${order.status} orders`,
+      });
+    }
+
+    const hadOtp = Boolean(order.deliveryInfo?.pickupOtp);
+    const pickupOtp = ensureOrderPickupOtp(order);
+    if (!hadOtp) {
+      await order.save();
+    }
+
+    res.json({
+      success: true,
+      data: {
+        orderId: order.orderId,
+        status: order.status,
+        pickupOtp,
+        pickupOtpVerified: Boolean(order.deliveryInfo?.pickupOtpVerified),
+        pickupOtpGeneratedAt: order.deliveryInfo?.pickupOtpGeneratedAt || null,
+        pickupOtpVerifiedAt: order.deliveryInfo?.pickupOtpVerifiedAt || null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ✅ Regenerate Pickup OTP (Restaurant Partner ONLY, before pickup verification)
+exports.regeneratePickupOtp = async (req, res, next) => {
+  try {
+    const { orderId } = req.params;
+    const order = await Order.findOne(getOrderQuery(orderId)).select('+deliveryInfo.pickupOtp');
+    if (!order) {
+      return res.status(404).json({ success: false, error: "Order not found" });
+    }
+
+    const resolvedResId = await resolveRestaurantIdForUser(req.user);
+    if (!resolvedResId || order.restaurantId.toString() !== resolvedResId) {
+      return res.status(403).json({ success: false, error: "Not authorized for this order" });
+    }
+
+    if (order.deliveryInfo?.pickupOtpVerified || ['picked_up', 'out_for_delivery', 'arrived_at_location', 'delivered', 'cancelled'].includes(order.status)) {
+      return res.status(400).json({
+        success: false,
+        error: "Cannot regenerate pickup OTP after order pickup or completion",
+      });
+    }
+
+    const pickupOtp = ensureOrderPickupOtp(order, true);
+    await order.save();
+
+    res.json({
+      success: true,
+      message: "Pickup OTP regenerated",
+      data: {
+        orderId: order.orderId,
+        pickupOtp,
+        pickupOtpVerified: false,
+        pickupOtpGeneratedAt: order.deliveryInfo.pickupOtpGeneratedAt,
+      },
     });
   } catch (err) {
     next(err);
@@ -1375,6 +1496,11 @@ exports.trackOrder = async (req, res, next) => {
 
     orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
     enrichOrderTiming(orderObj);
+    if (req.user.role === 'restaurant') {
+      orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
+    } else {
+      stripPickupOtp(orderObj);
+    }
 
     res.json({
       success: true,

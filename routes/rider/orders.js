@@ -7,7 +7,10 @@ router.use(auth);
 router.use(requireRole(['rider', 'admin', 'super_admin']));
 
 router.get('/available', riderController.getAvailableOrders);
-router.put('/:orderId/accept', riderController.acceptOrder);
+router.route('/:orderId/accept')
+  .put(riderController.acceptOrder)
+  .post(riderController.acceptOrder);
+router.post('/:orderId/pickup', riderController.pickupOrderWithOtp);
 router.get('/accepted', riderController.getAcceptedOrders);
 router.get('/current', riderController.getCurrentOrders);
 router.route('/:orderId/status')

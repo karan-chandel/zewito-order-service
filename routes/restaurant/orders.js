@@ -9,6 +9,8 @@ router.use(requireRole(["restaurant"]));
 // Orders management for restaurants
 router.get("/", orderController.getMyOrders);
 router.get("/my-orders", orderController.getMyOrders);
+router.get("/:orderId/pickup-otp", orderController.getPickupOtp);
+router.post("/:orderId/pickup-otp/regenerate", orderController.regeneratePickupOtp);
 router.get("/:orderId", orderController.getOrderById);
 router.route("/:orderId/status")
   .patch(orderController.updateOrderStatus)

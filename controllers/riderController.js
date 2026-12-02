@@ -3,6 +3,7 @@ const User = require('../models/User');
 const Rider = require('../models/Rider');
 const Order = require('../models/Order');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
+const { generatePickupOtp, verifyOtpConstantTime, stripPickupOtp } = require('../utils/pickupOtp');
 const logisticsClient = require('../utils/logisticsClient');
 const riderClient = require('../utils/riderClient');
 const { uploadBufferToCloudinary } = require('../middlewares/upload');
@@ -582,6 +583,7 @@ exports.acceptOrder = async (req, res, next) => {
     };
 
     const existingOrder = await Order.findOne(orderQuery)
+      .select('+deliveryInfo.pickupOtp')
       .populate('restaurantId', 'name address coordinates')
       .populate('customerId', 'name phone');
 
@@ -608,6 +610,8 @@ exports.acceptOrder = async (req, res, next) => {
 
     const { deliveryDistance, estimatedEarnings } = computeOrderDistanceAndEarnings(existingOrder);
     const estimatedDeliveryTime = new Date(Date.now() + 30 * 60 * 1000);
+    const pickupOtp = existingOrder.deliveryInfo?.pickupOtp || generatePickupOtp();
+    const pickupOtpGeneratedAt = existingOrder.deliveryInfo?.pickupOtpGeneratedAt || new Date();
 
     // Atomic conditional update prevents concurrent double-accept race conditions
     const order = await Order.findOneAndUpdate(
@@ -623,7 +627,11 @@ exports.acceptOrder = async (req, res, next) => {
           'deliveryInfo.assignedAt': new Date(),
           'deliveryInfo.estimatedDeliveryTime': estimatedDeliveryTime,
           'deliveryInfo.riderEarnings': estimatedEarnings,
-          'deliveryInfo.distance': deliveryDistance
+          'deliveryInfo.distance': deliveryDistance,
+          'deliveryInfo.pickupOtp': pickupOtp,
+          'deliveryInfo.pickupOtpGeneratedAt': pickupOtpGeneratedAt,
+          'deliveryInfo.pickupOtpVerified': false,
+          'deliveryInfo.pickupOtpVerifiedAt': null
         }
       },
       { new: true }
@@ -677,13 +685,23 @@ exports.acceptOrder = async (req, res, next) => {
         acceptedBy: rider.name,
         timestamp: new Date()
       });
+
+      if (order.restaurantId?._id) {
+        io.to(`restaurant_${order.restaurantId._id}`).emit('order_pickup_otp_ready', {
+          orderId: order.orderId,
+          orderMongoId: order._id,
+          pickupOtp,
+          riderName: rider.name,
+          timestamp: new Date()
+        });
+      }
     }
 
-    const orderWithEarnings = {
+    const orderWithEarnings = stripPickupOtp({
       ...order.toObject(),
       deliveryDistance: Math.round(deliveryDistance * 100) / 100,
       estimatedEarnings: estimatedEarnings
-    };
+    });
 
     res.json({
       success: true,
@@ -720,168 +738,254 @@ exports.getAcceptedOrders = async (req, res, next) => {
   }
 };
 
+// Shared helper for rider order transitions (`picked_up`, `out_for_delivery`, `arrived_at_location`, `delivered`, `failed`)
+async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng }) {
+  const validStatuses = ['picked_up', 'out_for_delivery', 'arrived_at_location', 'delivered', 'failed'];
+
+  if (!validStatuses.includes(status)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid status'
+    });
+  }
+
+  const rider = await riderClient.getRiderById(req.user._id, req.user.phone);
+  if (!rider) {
+    return res.status(404).json({
+      success: false,
+      message: 'Rider not found'
+    });
+  }
+
+  const orderQuery = {
+    $or: [
+      { orderId: req.params.orderId },
+      ...(mongoose.Types.ObjectId.isValid(req.params.orderId) ? [{ _id: req.params.orderId }] : [])
+    ],
+    riderId: rider._id
+  };
+  const order = await Order.findOne(orderQuery)
+    .select('+deliveryInfo.pickupOtp')
+    .populate('restaurantId', 'name')
+    .populate('customerId', 'name');
+
+  if (!order) {
+    return res.status(404).json({
+      success: false,
+      message: 'Order not found'
+    });
+  }
+
+  if (status === 'picked_up') {
+    const providedOtp = otp !== undefined && otp !== null ? String(otp).trim() : '';
+    const expectedOtp = order.deliveryInfo?.pickupOtp;
+
+    if (!expectedOtp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pickup OTP has not been generated for this order yet. Ask the restaurant to mark the order ready for pickup.'
+      });
+    }
+
+    if (!providedOtp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pickup OTP from restaurant is required'
+      });
+    }
+
+    if (!verifyOtpConstantTime(expectedOtp, providedOtp)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid pickup OTP. Please verify with the restaurant.'
+      });
+    }
+  } else if (
+    ['out_for_delivery', 'arrived_at_location', 'delivered'].includes(status) &&
+    (order.status === 'assigned_to_rider' ||
+      (order.deliveryInfo?.pickupOtp && !order.deliveryInfo?.pickupOtpVerified))
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'Order must be picked up with restaurant pickup OTP verification first.'
+    });
+  }
+
+  const previousStatus = order.status;
+  order.status = status;
+
+  order.statusHistory = order.statusHistory || [];
+  order.statusHistory.push({
+    status,
+    updatedBy: rider._id,
+    note,
+    timestamp: new Date(),
+    ...(lat && lng && { location: { lat, lng } })
+  });
+
+  const riderSyncPayload = {};
+  const localRiderUpdate = {};
+
+  if (status === 'picked_up') {
+    order.deliveryInfo = order.deliveryInfo || {};
+    order.deliveryInfo.pickedUpAt = new Date();
+    order.deliveryInfo.pickupOtpVerified = true;
+    order.deliveryInfo.pickupOtpVerifiedAt = new Date();
+  } else if (status === 'delivered') {
+    order.deliveredAt = new Date();
+    order.deliveryInfo = order.deliveryInfo || {};
+    order.deliveryInfo.deliveredAt = new Date();
+    order.deliveryInfo.actualDeliveryTime = new Date();
+
+    if (['cod', 'cash_on_delivery'].includes(order.paymentMethod) && order.paymentStatus !== 'paid') {
+      order.paymentStatus = 'paid';
+    }
+
+    // 🏍️ Process Delivery Partner Payout via zewito-logistics-service microservice
+    const payoutResult = await logisticsClient.processOrderDeliveryPayout(order, rider);
+    const earnings = payoutResult.totalPayout;
+
+    order.deliveryInfo.riderEarnings = earnings;
+    order.deliveryInfo.payoutSource = payoutResult.source;
+
+    riderSyncPayload.isAvailable = true;
+    riderSyncPayload.currentOrder = null;
+    riderSyncPayload.incrementTotalDeliveries = 1;
+    riderSyncPayload.incrementCompletedDeliveries = 1;
+    riderSyncPayload.addEarnings = earnings;
+
+    localRiderUpdate.$set = { isAvailable: true, currentOrder: null };
+    localRiderUpdate.$inc = {
+      totalDeliveries: 1,
+      completedDeliveries: 1,
+      'earnings.total': earnings,
+      'earnings.weekly': earnings,
+      'earnings.monthly': earnings
+    };
+  } else if (status === 'failed') {
+    riderSyncPayload.isAvailable = true;
+    riderSyncPayload.currentOrder = null;
+    riderSyncPayload.incrementCancelledDeliveries = 1;
+
+    localRiderUpdate.$set = { isAvailable: true, currentOrder: null };
+    localRiderUpdate.$inc = { cancelledDeliveries: 1 };
+  }
+
+  const tasks = [order.save()];
+  if (Object.keys(localRiderUpdate).length > 0) {
+    tasks.push(Rider.findByIdAndUpdate(rider._id, localRiderUpdate).catch(() => {}));
+  }
+  if (Object.keys(riderSyncPayload).length > 0) {
+    tasks.push(riderClient.syncRiderStats(rider._id, riderSyncPayload));
+  }
+
+  await Promise.all(tasks);
+
+  const io = req.app.get('io');
+  if (io) {
+    const rooms = [
+      order.customerId?._id ? `user_${order.customerId._id}` : null,
+      order.restaurantId?._id ? `restaurant_${order.restaurantId._id}` : null,
+      `order_${order.orderId}`
+    ].filter(Boolean);
+
+    emitSocket(io, rooms, 'order_delivery_status_updated', {
+      orderId: order.orderId,
+      orderMongoId: order._id,
+      status,
+      previousStatus,
+      riderId: rider._id,
+      riderName: rider.name,
+      customerId: order.customerId?._id,
+      restaurantId: order.restaurantId?._id,
+      estimatedDeliveryMinutes: order.estimatedDeliveryMinutes ?? 30,
+      orderConfirmedAt: order.orderConfirmedAt || null,
+      paymentStatus: order.paymentStatus,
+      pickupOtpVerified: Boolean(order.deliveryInfo?.pickupOtpVerified),
+      note,
+      timestamp: new Date()
+    });
+
+    const statusPayload = {
+      _id: order._id,
+      orderId: order.orderId,
+      status,
+      estimatedDeliveryMinutes: order.estimatedDeliveryMinutes ?? 30,
+      orderConfirmedAt: order.orderConfirmedAt || null,
+      paymentStatus: order.paymentStatus,
+      paymentMethod: order.paymentMethod,
+      riderId: rider._id,
+      pickupOtpVerified: Boolean(order.deliveryInfo?.pickupOtpVerified),
+      timestamp: new Date()
+    };
+    emitSocket(io, rooms, 'order_status_changed', statusPayload);
+    emitSocket(io, rooms, 'order_status_update', statusPayload);
+
+    if (status === 'picked_up' && order.restaurantId?._id) {
+      io.to(`restaurant_${order.restaurantId._id}`).emit('order_pickup_verified', {
+        orderId: order.orderId,
+        orderMongoId: order._id,
+        riderId: rider._id,
+        riderName: rider.name,
+        pickedUpAt: order.deliveryInfo.pickedUpAt,
+        timestamp: new Date()
+      });
+    }
+
+    const custPaymentId = (order.customerId?._id || order.customerId)?.toString();
+    if (status === 'delivered' && ['cod', 'cash_on_delivery'].includes(order.paymentMethod) && custPaymentId) {
+      io.to(`user_${custPaymentId}`).emit('payment_update', {
+        orderId: order.orderId,
+        paymentStatus: 'paid'
+      });
+    }
+  }
+
+  const sanitizedOrder = stripPickupOtp(order.toObject());
+  return res.json({
+    success: true,
+    message:
+      status === 'picked_up'
+        ? 'Pickup OTP verified and order picked up'
+        : 'Order status updated successfully',
+    data: {
+      order: sanitizedOrder,
+      ...(status === 'delivered' && { earnings: order.deliveryInfo.riderEarnings })
+    }
+  });
+}
+
+// ✅ Verify Pickup OTP & Mark Order Picked Up (POST /api/v1/rider/orders/:orderId/pickup)
+exports.pickupOrderWithOtp = async (req, res, next) => {
+  try {
+    const { otp, pickupOtp, note, lat, lng } = req.body;
+    await applyRiderOrderTransition({
+      req,
+      res,
+      status: 'picked_up',
+      otp: otp ?? pickupOtp,
+      note,
+      lat,
+      lng,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // ✅ Update Order Delivery Status
 exports.updateOrderStatusByRider = async (req, res, next) => {
   try {
-    const { note, lat, lng } = req.body;
+    const { note, lat, lng, otp, pickupOtp } = req.body;
     const status = typeof req.body.status === 'string' ? req.body.status.toLowerCase().trim() : req.body.status;
-    const validStatuses = ['picked_up', 'out_for_delivery', 'arrived_at_location', 'delivered', 'failed'];
-
-    if (!validStatuses.includes(status)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid status'
-      });
-    }
-
-    const rider = await riderClient.getRiderById(req.user._id);
-    if (!rider) {
-      return res.status(404).json({
-        success: false,
-        message: 'Rider not found'
-      });
-    }
-
-    const orderQuery = {
-      $or: [
-        { orderId: req.params.orderId },
-        ...(mongoose.Types.ObjectId.isValid(req.params.orderId) ? [{ _id: req.params.orderId }] : [])
-      ],
-      riderId: rider._id
-    };
-    const order = await Order.findOne(orderQuery)
-      .populate('restaurantId', 'name')
-      .populate('customerId', 'name');
-
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: 'Order not found'
-      });
-    }
-
-    const previousStatus = order.status;
-    order.status = status;
-
-    order.statusHistory = order.statusHistory || [];
-    order.statusHistory.push({
+    await applyRiderOrderTransition({
+      req,
+      res,
       status,
-      updatedBy: rider._id,
+      otp: otp ?? pickupOtp,
       note,
-      timestamp: new Date(),
-      ...(lat && lng && { location: { lat, lng } })
-    });
-
-    const riderSyncPayload = {};
-    const localRiderUpdate = {};
-
-    if (status === 'picked_up') {
-      order.deliveryInfo = order.deliveryInfo || {};
-      order.deliveryInfo.pickedUpAt = new Date();
-    } else if (status === 'delivered') {
-      order.deliveredAt = new Date();
-      order.deliveryInfo = order.deliveryInfo || {};
-      order.deliveryInfo.deliveredAt = new Date();
-      order.deliveryInfo.actualDeliveryTime = new Date();
-
-      if (['cod', 'cash_on_delivery'].includes(order.paymentMethod) && order.paymentStatus !== 'paid') {
-        order.paymentStatus = 'paid';
-      }
-
-      // 🏍️ Process Delivery Partner Payout via zewito-logistics-service microservice
-      const payoutResult = await logisticsClient.processOrderDeliveryPayout(order, rider);
-      const earnings = payoutResult.totalPayout;
-
-      order.deliveryInfo.riderEarnings = earnings;
-      order.deliveryInfo.payoutSource = payoutResult.source;
-
-      riderSyncPayload.isAvailable = true;
-      riderSyncPayload.currentOrder = null;
-      riderSyncPayload.incrementTotalDeliveries = 1;
-      riderSyncPayload.incrementCompletedDeliveries = 1;
-      riderSyncPayload.addEarnings = earnings;
-
-      localRiderUpdate.$set = { isAvailable: true, currentOrder: null };
-      localRiderUpdate.$inc = {
-        totalDeliveries: 1,
-        completedDeliveries: 1,
-        'earnings.total': earnings,
-        'earnings.weekly': earnings,
-        'earnings.monthly': earnings
-      };
-    } else if (status === 'failed') {
-      riderSyncPayload.isAvailable = true;
-      riderSyncPayload.currentOrder = null;
-      riderSyncPayload.incrementCancelledDeliveries = 1;
-
-      localRiderUpdate.$set = { isAvailable: true, currentOrder: null };
-      localRiderUpdate.$inc = { cancelledDeliveries: 1 };
-    }
-
-    const tasks = [order.save()];
-    if (Object.keys(localRiderUpdate).length > 0) {
-      tasks.push(Rider.findByIdAndUpdate(rider._id, localRiderUpdate).catch(() => {}));
-    }
-    if (Object.keys(riderSyncPayload).length > 0) {
-      tasks.push(riderClient.syncRiderStats(rider._id, riderSyncPayload));
-    }
-
-    await Promise.all(tasks);
-
-    const io = req.app.get('io');
-    if (io) {
-      const rooms = [
-        order.customerId?._id ? `user_${order.customerId._id}` : null,
-        order.restaurantId?._id ? `restaurant_${order.restaurantId._id}` : null,
-        `order_${order.orderId}`
-      ].filter(Boolean);
-
-      emitSocket(io, rooms, 'order_delivery_status_updated', {
-        orderId: order.orderId,
-        orderMongoId: order._id,
-        status,
-        previousStatus,
-        riderId: rider._id,
-        riderName: rider.name,
-        customerId: order.customerId?._id,
-        restaurantId: order.restaurantId?._id,
-        estimatedDeliveryMinutes: order.estimatedDeliveryMinutes ?? 30,
-        orderConfirmedAt: order.orderConfirmedAt || null,
-        paymentStatus: order.paymentStatus,
-        note,
-        timestamp: new Date()
-      });
-
-      const statusPayload = {
-        _id: order._id,
-        orderId: order.orderId,
-        status,
-        estimatedDeliveryMinutes: order.estimatedDeliveryMinutes ?? 30,
-        orderConfirmedAt: order.orderConfirmedAt || null,
-        paymentStatus: order.paymentStatus,
-        paymentMethod: order.paymentMethod,
-        riderId: rider._id,
-        timestamp: new Date()
-      };
-      emitSocket(io, rooms, 'order_status_changed', statusPayload);
-      emitSocket(io, rooms, 'order_status_update', statusPayload);
-
-      const custPaymentId = (order.customerId?._id || order.customerId)?.toString();
-      if (status === 'delivered' && ['cod', 'cash_on_delivery'].includes(order.paymentMethod) && custPaymentId) {
-        io.to(`user_${custPaymentId}`).emit('payment_update', {
-          orderId: order.orderId,
-          paymentStatus: 'paid'
-        });
-      }
-    }
-
-    res.json({
-      success: true,
-      message: 'Order status updated successfully',
-      data: {
-        order,
-        ...(status === 'delivered' && { earnings: order.deliveryInfo.riderEarnings })
-      }
+      lat,
+      lng,
     });
   } catch (error) {
     next(error);
