@@ -20,6 +20,7 @@ const catalogClient = require("../utils/catalogClient");
 const { createNotification, createRestaurantNotifications } = require('../utils/notificationHelper');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
 const { ensureOrderPickupOtp, stripPickupOtp } = require('../utils/pickupOtp');
+const { AUTH_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require('../config/config');
 
 // Helper to emit socket events safely
 function emitSocket(io, rooms = [], event, data) {
@@ -155,11 +156,11 @@ exports.createOrder = async (req, res, next) => {
       // 🛡️ Cross-DB Fallback: If address not yet in core food-delivery DB, fetch from Auth Service
       if (!matchedAddr) {
         try {
-          const authUrl = `${(process.env.AUTH_SERVICE_URL || "https://zewito-auth-service.onrender.com").replace(/\/+$/, "")}/api/v1/auth/address`;
+          const authUrl = `${String(process.env.AUTH_SERVICE_URL || AUTH_SERVICE_URL).replace(/\/+$/, "")}/api/v1/auth/address`;
           const authRes = await fetch(authUrl, {
             headers: {
               Authorization: req.headers.authorization,
-              "X-Internal-Secret": process.env.INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
+              "X-Internal-Secret": process.env.INTERNAL_SERVICE_SECRET || INTERNAL_SERVICE_SECRET,
             },
             signal: AbortSignal.timeout(4000),
           });

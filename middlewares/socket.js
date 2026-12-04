@@ -396,16 +396,33 @@ function initializeSocket(server) {
                 }
 
                 if (user.role === 'restaurant' && !user.restaurantId) {
+                    const lookupPhone = user.phone || decoded.phone || "";
+                    const lookupName = decoded.businessName || user.businessName || user.name || "";
+                    let resolvedRest = null;
                     try {
-                        const remoteRest = await catalogClient.getRestaurantByOwnerId(user._id);
-                        if (remoteRest?._id) {
-                            user.restaurantId = remoteRest._id;
-                            RestaurantUser.findByIdAndUpdate(user._id, {
-                                $set: { restaurantId: remoteRest._id, ...(remoteRest.name ? { businessName: remoteRest.name } : {}) }
-                            }).catch(() => {});
-                        }
+                        resolvedRest = await catalogClient.getRestaurantByOwnerId(user._id, lookupPhone, lookupName);
                     } catch {
-                        // Best-effort fallback; room join falls back to userId
+                        // Fall through to local Restaurant fallback
+                    }
+                    if (!resolvedRest?._id) {
+                        const cleanPhone = String(lookupPhone).trim().replace(/^\+91/, '').trim();
+                        resolvedRest = await Restaurant.findOne({
+                            $or: [
+                                { ownerId: user._id },
+                                { createdBy: user._id },
+                                ...(cleanPhone ? [
+                                    { "contact.phone": String(lookupPhone).trim() },
+                                    { "contact.phone": cleanPhone },
+                                    { "contact.phone": `+91${cleanPhone}` },
+                                ] : []),
+                            ],
+                        }).select("_id name").lean();
+                    }
+                    if (resolvedRest?._id) {
+                        user.restaurantId = resolvedRest._id;
+                        RestaurantUser.findByIdAndUpdate(user._id, {
+                            $set: { restaurantId: resolvedRest._id, ...(resolvedRest.name ? { businessName: resolvedRest.name } : {}) }
+                        }).catch(() => {});
                     }
                 }
 
@@ -465,7 +482,8 @@ function initializeSocket(server) {
             connectedUsers.riders.set(riderIdStr, socket.id);
             socket.join('riders_room');
             socket.join('available_riders');
-            console.log(`🏍️ SOCKET: Rider ${socket.userName} joined riders room`);
+            socket.join(`rider_${riderIdStr}`);
+            console.log(`🏍️ SOCKET: Rider ${socket.userName} joined riders room (${riderIdStr})`);
 
             // Update rider status
             Rider.findByIdAndUpdate(socket.userId, {
@@ -485,17 +503,18 @@ function initializeSocket(server) {
         } else if (socket.userRole === 'restaurant') {
             connectedUsers.restaurants.set(socket.userId.toString(), socket.id);
             socket.join('restaurants_room');
+            socket.join(`restaurant_${socket.userId}`);
 
             if (socket.user && socket.user.restaurantId) {
                 socket.join(`restaurant_${socket.user.restaurantId}`);
                 console.log(`🏪 SOCKET: Restaurant ${socket.userName} joined restaurant room: ${socket.user.restaurantId}`);
             } else {
-                socket.join(`restaurant_${socket.userId}`);
-                console.log(`🏪 SOCKET: Restaurant ${socket.userName} joined restaurant room`);
+                console.log(`🏪 SOCKET: Restaurant ${socket.userName} joined restaurant room: ${socket.userId}`);
             }
 
         } else if (socket.isAdmin) {
             connectedUsers.admins.set(socket.userId.toString(), socket.id);
+            socket.join('admins_room');
             socket.join('admin_dashboard_room');
             socket.join('admin_notifications_room');
             socket.join('admin_support_room');
@@ -814,7 +833,9 @@ function initializeSocket(server) {
                     if (effectiveOrder?._id || effectiveOrderId) {
                         const orderQuery = effectiveOrder?._id
                             ? { _id: effectiveOrder._id }
-                            : getOrderQuery(effectiveOrderId);
+                            : mongoose.Types.ObjectId.isValid(effectiveOrderId)
+                              ? { _id: effectiveOrderId }
+                              : { orderId: effectiveOrderId };
                         Order.findOneAndUpdate(
                             orderQuery,
                             {

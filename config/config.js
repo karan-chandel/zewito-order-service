@@ -2,16 +2,21 @@ require("dotenv").config();
 
 const isDev = process.env.NODE_ENV !== "production";
 
-const envAllowlist = (process.env.FRONTEND_URL || process.env.ALLOWED_ORIGINS || "")
-  ? (process.env.FRONTEND_URL || process.env.ALLOWED_ORIGINS || "")
-      .split(",")
-      .map(url => url.trim().replace(/\/$/, ""))
-      .filter(Boolean)
-  : [];
+const envAllowlist = [process.env.FRONTEND_URL, process.env.ALLOWED_ORIGINS]
+  .filter(Boolean)
+  .join(",")
+  .split(",")
+  .map(url => url.trim().replace(/\/$/, ""))
+  .filter(Boolean);
 
 const baseAllowlist = [
-  "https://admin.socket.io",
-  "https://zewito-api-gateway-rfll.onrender.com"
+  "https://api.zewito.com",
+  "https://zewito.com",
+  "https://www.zewito.com",
+  "https://restaurant.zewito.com",
+  "https://rider.zewito.com",
+  "https://admin.zewito.com",
+  "https://admin.socket.io"
 ];
 
 // Dual-Environment: Automatically allow all local development frontend & microservice ports
@@ -52,7 +57,7 @@ if (process.env.NODE_ENV === "production") {
 
 const orderServiceUrl =
   process.env.ORDER_SERVICE_URL ||
-  (isDev ? "http://localhost:5050" : "https://food-delivery-backend-api-n91v.onrender.com");
+  (isDev ? "http://localhost:5050" : "http://core-backend:5050");
 
 module.exports = {
   PORT: process.env.PORT || 5050,
@@ -67,22 +72,22 @@ module.exports = {
   CORE_PLATFORM_URL: orderServiceUrl,
   CATALOG_SERVICE_URL:
     process.env.CATALOG_SERVICE_URL ||
-    (isDev ? "http://localhost:4001" : "https://zewito-catalog-service-fl4q.onrender.com"),
+    (isDev ? "http://localhost:4001" : "http://catalog-service:4001"),
   RIDER_SERVICE_URL:
     process.env.RIDER_SERVICE_URL ||
-    (isDev ? "http://localhost:5054" : "https://zewito-rider-service-5j83.onrender.com"),
+    (isDev ? "http://localhost:5054" : "http://rider-service:5054"),
   LOGISTICS_SERVICE_URL:
     process.env.LOGISTICS_SERVICE_URL ||
-    (isDev ? "http://localhost:5051" : "https://zewito-logistics-service-5r7w.onrender.com"),
+    (isDev ? "http://localhost:5051" : "http://logistics-service:5051"),
   AUTH_SERVICE_URL:
     process.env.AUTH_SERVICE_URL ||
-    (isDev ? "http://localhost:5052" : "https://zewito-auth-service.onrender.com"),
+    (isDev ? "http://localhost:5052" : "http://auth-service:5052"),
   ADMIN_SERVICE_URL:
     process.env.ADMIN_SERVICE_URL ||
-    (isDev ? "http://localhost:5053" : "https://zewito-admin-service.onrender.com"),
+    (isDev ? "http://localhost:5053" : "http://admin-service:5053"),
   GATEWAY_URL:
     process.env.GATEWAY_URL ||
-    (isDev ? "http://localhost:8000" : "https://zewito-api-gateway-rfll.onrender.com"),
+    (isDev ? "http://localhost:8000" : "https://api.zewito.com"),
   INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
   REDIS_URL: process.env.REDIS_URL || process.env.REDIS_URI || "",
   SMS_CLOUD_API_KEY: process.env.SMS_CLOUD_API_KEY || "",

@@ -6,7 +6,7 @@ const OTP = require("../models/OTP");
 const Restaurant = require("../models/Restaurant");
 const Order = require("../models/Order");
 const jwt = require("jsonwebtoken");
-const { JWT_SECRET, DEBUG_OTP } = require("../config/config");
+const { JWT_SECRET, DEBUG_OTP, AUTH_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require("../config/config");
 const { uploadBufferToCloudinary } = require('../middlewares/upload');
 const tokenHelper = require("../utils/tokenHelper");
 const smsService = require("../utils/smsService");
@@ -531,9 +531,9 @@ exports.updateProfile = async (req, res, next) => {
     }
 
     // 🔄 Sync updated profile to zewito-auth-service
-    const authServiceUrl = process.env.AUTH_SERVICE_URL || (process.env.NODE_ENV !== "production" ? "http://localhost:5052" : "https://zewito-auth-service.onrender.com");
+    const authServiceUrl = process.env.AUTH_SERVICE_URL || AUTH_SERVICE_URL;
     if (authServiceUrl && updatedUser) {
-      const secret = process.env.INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595";
+      const secret = process.env.INTERNAL_SERVICE_SECRET || INTERNAL_SERVICE_SECRET;
       fetch(`${authServiceUrl.replace(/\/+$/, "")}/api/v1/auth/internal/sync-profile`, {
         method: "POST",
         headers: {
