@@ -103,10 +103,10 @@ exports.createOrder = async (req, res, next) => {
       }
     }
 
-    if (!restaurantId || !deliveryAddress || !paymentMethod) {
+    if (!restaurantId || !deliveryAddress || !paymentMethod || typeof deliveryAddress !== "object" || Array.isArray(deliveryAddress)) {
       return res.status(400).json({
         success: false,
-        error: "Missing required fields: restaurantId, deliveryAddress, paymentMethod",
+        error: "Missing or invalid required fields: restaurantId, valid deliveryAddress object, paymentMethod",
       });
     }
 
@@ -902,6 +902,12 @@ exports.updateOrderStatus = async (req, res, next) => {
     }
 
     const statusChanged = status !== order.status;
+    if (statusChanged && ['delivered', 'cancelled'].includes(order.status)) {
+      return res.status(409).json({
+        success: false,
+        error: `Order is already '${order.status}' and cannot transition to '${status}'`
+      });
+    }
     order.status = status;
 
     if (statusChanged || note || location) {
@@ -955,7 +961,7 @@ exports.updateOrderStatus = async (req, res, next) => {
         order.paymentStatus = 'paid';
       }
 
-      if (['online', 'upi', 'card'].includes(order.paymentMethod)) {
+      if (!['cod', 'cash_on_delivery'].includes(order.paymentMethod)) {
         if (order.paymentStatus !== 'paid') {
           return res.status(400).json({
             success: false,
@@ -1090,15 +1096,18 @@ exports.updateOrderStatus = async (req, res, next) => {
       }
     }
 
+    const notifyCustomerId = updatedOrder.customerId?._id || updatedOrder.customerId || order.customerId;
     if (status === 'ready_for_pickup') {
-      await createNotification({
-        userId: updatedOrder.customerId._id,
-        title: 'Order Ready for Pickup',
-        message: `Order #${updatedOrder.orderId} is ready for pickup`,
-        type: 'order',
-        data: { orderId: updatedOrder.orderId, event: 'ready_for_pickup' },
-        priority: 'high'
-      });
+      if (notifyCustomerId) {
+        await createNotification({
+          userId: notifyCustomerId,
+          title: 'Order Ready for Pickup',
+          message: `Order #${updatedOrder.orderId} is ready for pickup`,
+          type: 'order',
+          data: { orderId: updatedOrder.orderId, event: 'ready_for_pickup' },
+          priority: 'high'
+        });
+      }
 
       const riders = await Rider.find({ isAvailable: true });
       for (const rider of riders) {
@@ -1113,9 +1122,9 @@ exports.updateOrderStatus = async (req, res, next) => {
       }
     }
 
-    if (status === 'delivered') {
+    if (status === 'delivered' && notifyCustomerId) {
       await createNotification({
-        userId: updatedOrder.customerId._id,
+        userId: notifyCustomerId,
         title: 'Order Delivered 🎉',
         message: `Order #${updatedOrder.orderId} delivered successfully`,
         type: 'order',
@@ -1140,27 +1149,38 @@ exports.updateOrderStatus = async (req, res, next) => {
 exports.cancelOrder = async (req, res, next) => {
   try {
     const { orderId } = req.params;
-    const order = await Order.findOne(getOrderQuery(orderId)).populate('customerId');
+    const existingOrder = await Order.findOne(getOrderQuery(orderId)).populate('customerId');
 
-    if (!order) return res.status(404).json({ success: false, error: "Order not found" });
+    if (!existingOrder) return res.status(404).json({ success: false, error: "Order not found" });
 
-    const custId = (order.customerId?._id || order.customerId)?.toString();
+    const custId = (existingOrder.customerId?._id || existingOrder.customerId)?.toString();
     if (!custId || custId !== req.user._id.toString())
       return res.status(403).json({ success: false, error: "Not allowed" });
 
     const nonCancellable = ['out_for_delivery', 'delivered', 'cancelled'];
-    if (nonCancellable.includes(order.status))
+    if (nonCancellable.includes(existingOrder.status)) {
       return res.status(400).json({ success: false, error: "Order cannot be cancelled now" });
+    }
 
-    order.status = 'cancelled';
-    order.cancelledAt = new Date();
-    order.statusHistory.push({
-      status: 'cancelled',
-      timestamp: new Date(),
-      updatedBy: req.user._id
-    });
+    const cancelledAt = new Date();
+    const order = await Order.findOneAndUpdate(
+      { _id: existingOrder._id, customerId: req.user._id, status: { $nin: nonCancellable } },
+      {
+        $set: { status: 'cancelled', cancelledAt },
+        $push: {
+          statusHistory: {
+            status: 'cancelled',
+            timestamp: cancelledAt,
+            updatedBy: req.user._id
+          }
+        }
+      },
+      { new: true }
+    ).populate('customerId');
 
-    await order.save();
+    if (!order) {
+      return res.status(409).json({ success: false, error: "Order cannot be cancelled now" });
+    }
 
     // Release claimed coupon/offer usage count on cancellation
     releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
@@ -1536,16 +1556,31 @@ exports.updateRiderLocation = async (req, res, next) => {
   try {
     const { orderId } = req.params;
     const { lat, lng, address } = req.body;
+    const numericLat = parseFloat(lat);
+    const numericLng = parseFloat(lng);
 
-    const order = await Order.findOne({ orderId });
+    if (
+      !Number.isFinite(numericLat) ||
+      !Number.isFinite(numericLng) ||
+      numericLat < -90 ||
+      numericLat > 90 ||
+      numericLng < -180 ||
+      numericLng > 180
+    ) {
+      return res.status(400).json({ success: false, error: "Valid lat and lng coordinates are required" });
+    }
+
+    const order = await Order.findOne(getOrderQuery(orderId));
     if (!order) return res.status(404).json({ success: false, error: "Order not found" });
 
-    if (!order.riderId || order.riderId.toString() !== req.user._id.toString())
+    const isAdmin = ['admin', 'super_admin'].includes(req.user.role);
+    const requesterId = req.user._id || req.user.userId || req.admin?._id;
+    if (!isAdmin && (!order.riderId || !requesterId || order.riderId.toString() !== requesterId.toString()))
       return res.status(403).json({ success: false, error: "Not authorized" });
 
     order.riderLocation = {
-      lat,
-      lng,
+      lat: numericLat,
+      lng: numericLng,
       address,
       updatedAt: new Date()
     };
@@ -1556,12 +1591,12 @@ exports.updateRiderLocation = async (req, res, next) => {
     if (io) {
       const locationPayload = {
         orderId: order.orderId,
-        riderId: req.user._id,
-        currentLocation: { lat, lng, address },
-        lat,
-        lng,
+        riderId: order.riderId || requesterId,
+        currentLocation: { lat: numericLat, lng: numericLng, address },
+        lat: numericLat,
+        lng: numericLng,
         address,
-        location: { lat, lng, address },
+        location: { lat: numericLat, lng: numericLng, address },
         timestamp: new Date()
       };
 
@@ -1611,24 +1646,40 @@ exports.addOrderReview = async (req, res, next) => {
     if (order.status !== 'delivered')
       return res.status(400).json({ success: false, error: "Can only review delivered orders" });
 
+    let numericRestRating;
     if (restaurantRating !== undefined) {
-      order.restaurantRating = restaurantRating;
-      order.restaurantReview = restaurantReview;
+      numericRestRating = Number(restaurantRating);
+      if (!Number.isFinite(numericRestRating) || numericRestRating < 1 || numericRestRating > 5) {
+        return res.status(400).json({ success: false, error: "restaurantRating must be a number between 1 and 5" });
+      }
+      if (order.restaurantRating !== undefined && order.restaurantRating !== null) {
+        return res.status(409).json({ success: false, error: "Restaurant already reviewed for this order" });
+      }
+      order.restaurantRating = numericRestRating;
+      order.restaurantReview = typeof restaurantReview === 'string' ? restaurantReview : "";
     }
 
+    let numericRiderRating;
     if (riderRating !== undefined && order.riderId) {
-      order.riderRating = riderRating;
-      order.riderReview = riderReview;
+      numericRiderRating = Number(riderRating);
+      if (!Number.isFinite(numericRiderRating) || numericRiderRating < 1 || numericRiderRating > 5) {
+        return res.status(400).json({ success: false, error: "riderRating must be a number between 1 and 5" });
+      }
+      if (order.riderRating !== undefined && order.riderRating !== null) {
+        return res.status(409).json({ success: false, error: "Rider already reviewed for this order" });
+      }
+      order.riderRating = numericRiderRating;
+      order.riderReview = typeof riderReview === 'string' ? riderReview : "";
     }
 
     await order.save();
 
-    if (restaurantRating) {
+    if (numericRestRating !== undefined) {
       catalogClient.syncRestaurantReview(order.restaurantId, {
-        customerId: order.customerId._id || order.customerId,
+        customerId: order.customerId?._id || order.customerId,
         orderId: order.orderId,
-        rating: restaurantRating,
-        review: restaurantReview || "",
+        rating: numericRestRating,
+        review: order.restaurantReview || "",
       }).catch(() => {});
 
       const restaurant = await Restaurant.findById(order.restaurantId);
@@ -1637,15 +1688,15 @@ exports.addOrderReview = async (req, res, next) => {
         const currentCount = restaurant.rating.count || 0;
         const currentAvg = restaurant.rating.average || 0;
         const newCount = currentCount + 1;
-        const newAvg = (currentAvg * currentCount + restaurantRating) / newCount;
+        const newAvg = (currentAvg * currentCount + numericRestRating) / newCount;
         restaurant.rating.count = newCount;
         restaurant.rating.average = Math.round(newAvg * 10) / 10;
-        if (restaurantReview) {
+        if (order.restaurantReview) {
           restaurant.rating.reviews.push({
-            customerId: order.customerId._id || order.customerId,
+            customerId: order.customerId?._id || order.customerId,
             orderId: order.orderId,
-            rating: restaurantRating,
-            review: restaurantReview,
+            rating: numericRestRating,
+            review: order.restaurantReview,
             createdAt: new Date()
           });
         }
@@ -1653,52 +1704,52 @@ exports.addOrderReview = async (req, res, next) => {
       }
     }
 
-    if (riderRating && order.riderId) {
+    if (numericRiderRating !== undefined && order.riderId) {
       const rider = await Rider.findById(order.riderId);
       if (rider) {
         const currentCount = rider.totalRatings || 0;
         const currentAvg = rider.averageRating || 0;
         const newCount = currentCount + 1;
-        const newAvg = (currentAvg * currentCount + riderRating) / newCount;
+        const newAvg = (currentAvg * currentCount + numericRiderRating) / newCount;
         rider.totalRatings = newCount;
         rider.averageRating = Math.round(newAvg * 10) / 10;
         rider.ratings = rider.ratings || [];
         rider.ratings.push({
-          customerId: order.customerId._id || order.customerId,
+          customerId: order.customerId?._id || order.customerId,
           orderId: order.orderId,
-          rating: riderRating,
-          feedback: riderReview,
+          rating: numericRiderRating,
+          feedback: order.riderReview,
           createdAt: new Date()
         });
         await rider.save();
       }
     }
 
-    if (restaurantRating) {
+    if (numericRestRating !== undefined) {
       await createRestaurantNotifications(order.restaurantId, {
         title: 'New Review Received',
-        message: `You received a ${restaurantRating} star review for order #${order.orderId}`,
+        message: `You received a ${numericRestRating} star review for order #${order.orderId}`,
         type: 'rating',
         data: {
           orderId: order.orderId,
-          rating: restaurantRating,
-          review: restaurantReview,
+          rating: numericRestRating,
+          review: order.restaurantReview,
           type: 'restaurant_review'
         },
         priority: 'medium'
       });
     }
 
-    if (riderRating && order.riderId) {
+    if (numericRiderRating !== undefined && order.riderId) {
       await createNotification({
         userId: order.riderId,
         title: 'New Review Received',
-        message: `You received a ${riderRating} star review for order #${order.orderId}`,
+        message: `You received a ${numericRiderRating} star review for order #${order.orderId}`,
         type: 'rating',
         data: {
           orderId: order.orderId,
-          rating: riderRating,
-          review: riderReview,
+          rating: numericRiderRating,
+          review: order.riderReview,
           type: 'rider_review'
         },
         priority: 'medium'
@@ -1712,8 +1763,8 @@ exports.addOrderReview = async (req, res, next) => {
           orderId: order.orderId,
           restaurantId: order.restaurantId,
           riderId: order.riderId,
-          rating: restaurantRating || riderRating || 5,
-          review: restaurantReview || riderReview || "",
+          rating: numericRestRating || numericRiderRating || 5,
+          review: order.restaurantReview || order.riderReview || "",
           createdAt: new Date(),
         },
       },

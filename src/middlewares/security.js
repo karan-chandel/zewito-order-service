@@ -51,7 +51,14 @@ function sanitizeObject(obj) {
 
 function mongoSanitize(req, res, next) {
   if (req.body) req.body = sanitizeObject(req.body);
-  if (req.query) req.query = sanitizeObject(req.query);
+  if (req.query) {
+    Object.defineProperty(req, "query", {
+      value: sanitizeObject(req.query),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
   if (req.params) req.params = sanitizeObject(req.params);
   next();
 }

@@ -28,7 +28,7 @@ const authenticateToken = async (req, res, next) => {
       });
     }
 
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     // console.log("🔐 Decoded Token - UserID:", decoded.userId, "Role:", decoded.role);
     
     // ✅ CHECK IF IT'S AN ADMIN TOKEN
@@ -85,6 +85,10 @@ const authenticateToken = async (req, res, next) => {
           } catch (syncErr) {
             user = await Customer.findOne({ phone: decoded.phone });
             if (!user) {
+              const existingBase = await User.findById(decoded.userId).lean();
+              if (existingBase && existingBase.isActive === false) {
+                return res.status(401).json({ success: false, error: "User account is deactivated" });
+              }
               user = {
                 _id: decoded.userId,
                 name: decoded.name && !isPlaceholder(decoded.name) ? decoded.name : "",
@@ -92,7 +96,7 @@ const authenticateToken = async (req, res, next) => {
                 email: decoded.email || "",
                 role: 'customer',
                 isVerified: decoded.isVerified ?? true,
-                isActive: true,
+                isActive: existingBase ? existingBase.isActive !== false : true,
               };
             }
           }
@@ -182,13 +186,13 @@ const authenticateToken = async (req, res, next) => {
       }
 
       // ✅ Check verification for riders/restaurants (allow profile viewing & completion/onboarding routes)
-      const isCompletionRoute = 
-        req.originalUrl.includes('/rider/complete') ||
-        req.originalUrl.includes('/rider/auth/complete') ||
-        (req.originalUrl.includes('/rider/profile') && !req.originalUrl.includes('/availability') && !req.originalUrl.includes('/earnings') && !req.originalUrl.includes('/history')) ||
-        req.originalUrl.includes('/restaurant/complete') ||
-        req.originalUrl.includes('/restaurant/auth/complete') ||
-        (req.originalUrl.includes('/restaurants') && req.method === 'POST');
+      const pathname = (req.originalUrl || req.path || '').split('?')[0];
+      const isCompletionRoute =
+        /(^|\/)rider\/(complete|auth\/complete)(\/|$)/.test(pathname) ||
+        (/(^|\/)rider\/profile(\/|$)/.test(pathname) &&
+          !/(^|\/)(availability|earnings|history)(\/|$)/.test(pathname)) ||
+        /(^|\/)restaurant\/(complete|auth\/complete)(\/|$)/.test(pathname) ||
+        (/(^|\/)restaurants(\/|$)/.test(pathname) && req.method === 'POST');
 
       const isAccountVerified = Boolean(user.isVerified || decoded.isVerified);
       if (user.role !== 'customer' && !isAccountVerified && !isCompletionRoute) {
@@ -278,7 +282,7 @@ const requirePermission = (module, action) => {
     }
 
     // Check specific permission
-    if (!req.admin.permissions[module] || !req.admin.permissions[module][action]) {
+    if (!req.admin.permissions?.[module]?.[action]) {
       return res.status(403).json({
         success: false,
         error: `Insufficient permissions. Required: ${module}.${action}`

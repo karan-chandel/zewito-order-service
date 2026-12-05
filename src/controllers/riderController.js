@@ -124,8 +124,12 @@ exports.updateRiderProfile = async (req, res, next) => {
     const user = await User.findById(userId);
 
     if (!user) {
-      if (req.files?.licensePhoto?.[0]) fs.unlinkSync(req.files.licensePhoto[0].path);
-      if (req.files?.vehiclePhoto?.[0]) fs.unlinkSync(req.files.vehiclePhoto[0].path);
+      if (req.files?.licensePhoto?.[0]?.path && fs.existsSync(req.files.licensePhoto[0].path)) {
+        fs.unlinkSync(req.files.licensePhoto[0].path);
+      }
+      if (req.files?.vehiclePhoto?.[0]?.path && fs.existsSync(req.files.vehiclePhoto[0].path)) {
+        fs.unlinkSync(req.files.vehiclePhoto[0].path);
+      }
 
       return res.status(404).json({
         success: false,
@@ -134,8 +138,12 @@ exports.updateRiderProfile = async (req, res, next) => {
     }
 
     if (user.role !== 'rider') {
-      if (req.files?.licensePhoto?.[0]) fs.unlinkSync(req.files.licensePhoto[0].path);
-      if (req.files?.vehiclePhoto?.[0]) fs.unlinkSync(req.files.vehiclePhoto[0].path);
+      if (req.files?.licensePhoto?.[0]?.path && fs.existsSync(req.files.licensePhoto[0].path)) {
+        fs.unlinkSync(req.files.licensePhoto[0].path);
+      }
+      if (req.files?.vehiclePhoto?.[0]?.path && fs.existsSync(req.files.vehiclePhoto[0].path)) {
+        fs.unlinkSync(req.files.vehiclePhoto[0].path);
+      }
 
       return res.status(403).json({
         success: false,
@@ -153,8 +161,12 @@ exports.updateRiderProfile = async (req, res, next) => {
       } = req.body;
 
       if (!name || !vehicleType || !vehicleNo || !licenseNumber) {
-        if (req.files?.licensePhoto?.[0]) fs.unlinkSync(req.files.licensePhoto[0].path);
-        if (req.files?.vehiclePhoto?.[0]) fs.unlinkSync(req.files.vehiclePhoto[0].path);
+        if (req.files?.licensePhoto?.[0]?.path && fs.existsSync(req.files.licensePhoto[0].path)) {
+          fs.unlinkSync(req.files.licensePhoto[0].path);
+        }
+        if (req.files?.vehiclePhoto?.[0]?.path && fs.existsSync(req.files.vehiclePhoto[0].path)) {
+          fs.unlinkSync(req.files.vehiclePhoto[0].path);
+        }
 
         return res.status(400).json({
           success: false,
@@ -434,6 +446,19 @@ exports.updateRiderLocation = async (req, res, next) => {
 
     const numericLat = parseFloat(lat);
     const numericLng = parseFloat(lng);
+    if (
+      !Number.isFinite(numericLat) ||
+      !Number.isFinite(numericLng) ||
+      numericLat < -90 ||
+      numericLat > 90 ||
+      numericLng < -180 ||
+      numericLng > 180
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid latitude or longitude coordinates'
+      });
+    }
     const riderId = req.user._id;
 
     // 1. Fast Redis Geospatial index update (< 1ms)
@@ -568,10 +593,10 @@ exports.getAvailableOrders = async (req, res, next) => {
 exports.acceptOrder = async (req, res, next) => {
   try {
     const rider = await riderClient.getRiderById(req.user._id, req.user.phone);
-    if (!rider || !rider.isAvailable) {
+    if (!rider || !rider.isVerified || !rider.isOnline || !rider.isAvailable || rider.currentOrder) {
       return res.status(400).json({
         success: false,
-        message: 'Rider is not available'
+        message: 'Rider is not online, verified, and available'
       });
     }
 
@@ -613,6 +638,24 @@ exports.acceptOrder = async (req, res, next) => {
     const pickupOtp = existingOrder.deliveryInfo?.pickupOtp || generatePickupOtp();
     const pickupOtpGeneratedAt = existingOrder.deliveryInfo?.pickupOtpGeneratedAt || new Date();
 
+    // Atomic rider lock prevents simultaneous multi-order accept race
+    const claimedRider = await Rider.findOneAndUpdate(
+      {
+        _id: rider._id,
+        isAvailable: true,
+        $or: [{ currentOrder: null }, { currentOrder: { $exists: false } }]
+      },
+      { $set: { isAvailable: false } },
+      { new: true }
+    );
+
+    if (!claimedRider) {
+      return res.status(409).json({
+        success: false,
+        message: 'Rider already has an active delivery order'
+      });
+    }
+
     // Atomic conditional update prevents concurrent double-accept race conditions
     const order = await Order.findOneAndUpdate(
       {
@@ -640,6 +683,9 @@ exports.acceptOrder = async (req, res, next) => {
       .populate('customerId', 'name phone');
 
     if (!order) {
+      await Rider.findByIdAndUpdate(rider._id, {
+        $set: { isAvailable: true, currentOrder: null }
+      }).catch(() => {});
       return res.status(409).json({
         success: false,
         message: 'Order already assigned to another rider'
@@ -739,8 +785,16 @@ exports.getAcceptedOrders = async (req, res, next) => {
 };
 
 // Shared helper for rider order transitions (`picked_up`, `out_for_delivery`, `arrived_at_location`, `delivered`, `failed`)
+const RIDER_ALLOWED_FROM = {
+  picked_up: ['assigned_to_rider'],
+  out_for_delivery: ['picked_up'],
+  arrived_at_location: ['picked_up', 'out_for_delivery'],
+  delivered: ['picked_up', 'out_for_delivery', 'arrived_at_location'],
+  failed: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'],
+};
+
 async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng }) {
-  const validStatuses = ['picked_up', 'out_for_delivery', 'arrived_at_location', 'delivered', 'failed'];
+  const validStatuses = Object.keys(RIDER_ALLOWED_FROM);
 
   if (!validStatuses.includes(status)) {
     return res.status(400).json({
@@ -776,6 +830,14 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     });
   }
 
+  const allowedFromStatuses = RIDER_ALLOWED_FROM[status];
+  if (!allowedFromStatuses.includes(order.status)) {
+    return res.status(409).json({
+      success: false,
+      message: `Cannot transition order from '${order.status}' to '${status}'`
+    });
+  }
+
   if (status === 'picked_up') {
     const providedOtp = otp !== undefined && otp !== null ? String(otp).trim() : '';
     const expectedOtp = order.deliveryInfo?.pickupOtp;
@@ -802,8 +864,7 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     }
   } else if (
     ['out_for_delivery', 'arrived_at_location', 'delivered'].includes(status) &&
-    (order.status === 'assigned_to_rider' ||
-      (order.deliveryInfo?.pickupOtp && !order.deliveryInfo?.pickupOtpVerified))
+    (order.deliveryInfo?.pickupOtp && !order.deliveryInfo?.pickupOtpVerified)
   ) {
     return res.status(400).json({
       success: false,
@@ -811,42 +872,72 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     });
   }
 
-  const previousStatus = order.status;
-  order.status = status;
+  if (
+    status === 'delivered' &&
+    !['cod', 'cash_on_delivery'].includes(order.paymentMethod) &&
+    order.paymentStatus !== 'paid'
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'Cannot mark as delivered. Online payment has not completed yet.'
+    });
+  }
 
-  order.statusHistory = order.statusHistory || [];
-  order.statusHistory.push({
+  const previousStatus = order.status;
+  const now = new Date();
+  const statusHistoryEntry = {
     status,
     updatedBy: rider._id,
     note,
-    timestamp: new Date(),
-    ...(lat && lng && { location: { lat, lng } })
-  });
+    timestamp: now,
+    ...(lat !== undefined && lng !== undefined && Number.isFinite(Number(lat)) && Number.isFinite(Number(lng))
+      ? { location: { lat: Number(lat), lng: Number(lng) } }
+      : {})
+  };
 
+  const setUpdate = { status };
+  if (status === 'picked_up') {
+    setUpdate['deliveryInfo.pickedUpAt'] = now;
+    setUpdate['deliveryInfo.pickupOtpVerified'] = true;
+    setUpdate['deliveryInfo.pickupOtpVerifiedAt'] = now;
+  } else if (status === 'delivered') {
+    setUpdate.deliveredAt = now;
+    setUpdate['deliveryInfo.deliveredAt'] = now;
+    setUpdate['deliveryInfo.actualDeliveryTime'] = now;
+    if (['cod', 'cash_on_delivery'].includes(order.paymentMethod) && order.paymentStatus !== 'paid') {
+      setUpdate.paymentStatus = 'paid';
+    }
+  }
+
+  // Atomic state claim prevents duplicate payout or double earnings increment
+  const claimedOrder = await Order.findOneAndUpdate(
+    { _id: order._id, riderId: rider._id, status: { $in: allowedFromStatuses } },
+    { $set: setUpdate, $push: { statusHistory: statusHistoryEntry } },
+    { new: true }
+  );
+
+  if (!claimedOrder) {
+    return res.status(409).json({
+      success: false,
+      message: 'Order status already changed by another request'
+    });
+  }
+
+  Object.assign(order, claimedOrder.toObject());
   const riderSyncPayload = {};
   const localRiderUpdate = {};
 
-  if (status === 'picked_up') {
-    order.deliveryInfo = order.deliveryInfo || {};
-    order.deliveryInfo.pickedUpAt = new Date();
-    order.deliveryInfo.pickupOtpVerified = true;
-    order.deliveryInfo.pickupOtpVerifiedAt = new Date();
-  } else if (status === 'delivered') {
-    order.deliveredAt = new Date();
-    order.deliveryInfo = order.deliveryInfo || {};
-    order.deliveryInfo.deliveredAt = new Date();
-    order.deliveryInfo.actualDeliveryTime = new Date();
-
-    if (['cod', 'cash_on_delivery'].includes(order.paymentMethod) && order.paymentStatus !== 'paid') {
-      order.paymentStatus = 'paid';
-    }
-
+  if (status === 'delivered') {
     // 🏍️ Process Delivery Partner Payout via zewito-logistics-service microservice
     const payoutResult = await logisticsClient.processOrderDeliveryPayout(order, rider);
     const earnings = payoutResult.totalPayout;
 
-    order.deliveryInfo.riderEarnings = earnings;
-    order.deliveryInfo.payoutSource = payoutResult.source;
+    await Order.findByIdAndUpdate(order._id, {
+      $set: {
+        'deliveryInfo.riderEarnings': earnings,
+        'deliveryInfo.payoutSource': payoutResult.source,
+      }
+    }).catch(() => {});
 
     riderSyncPayload.isAvailable = true;
     riderSyncPayload.currentOrder = null;
@@ -871,7 +962,7 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     localRiderUpdate.$inc = { cancelledDeliveries: 1 };
   }
 
-  const tasks = [order.save()];
+  const tasks = [];
   if (Object.keys(localRiderUpdate).length > 0) {
     tasks.push(Rider.findByIdAndUpdate(rider._id, localRiderUpdate).catch(() => {}));
   }
@@ -879,7 +970,9 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     tasks.push(riderClient.syncRiderStats(rider._id, riderSyncPayload));
   }
 
-  await Promise.all(tasks);
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
 
   const io = req.app.get('io');
   if (io) {

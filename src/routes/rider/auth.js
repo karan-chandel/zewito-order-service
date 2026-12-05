@@ -1,10 +1,12 @@
 const express = require("express");
+const crypto = require("crypto");
 const router = express.Router();
 const authController = require("../../controllers/authController");
 const User = require("../../models/User");
 const Rider = require("../../models/Rider");
 const OTP = require("../../models/OTP");
 const { auth, requireRole } = require("../../middlewares/auth");
+const { otpLimiter } = require("../../middlewares/security");
 const multer = require("multer");
 
 const riderUpload = multer({
@@ -122,31 +124,42 @@ router.get('/registration-status/:phone', async (req, res, next) => {
 });
 
 // Resend OTP for rider
-router.post('/resend-otp', async (req, res, next) => {
+router.post('/resend-otp', otpLimiter, async (req, res, next) => {
   try {
-    const { phone } = req.body;
-    if (!phone) {
+    const rawPhone = req.body?.phone;
+    if (typeof rawPhone !== 'string' || !rawPhone.trim()) {
       return res.status(400).json({ success: false, error: 'Phone is required' });
     }
+    const cleanPhone = rawPhone.trim().replace(/\s+/g, '');
+    if (!/^[0-9+\-()]{10,15}$/.test(cleanPhone)) {
+      return res.status(400).json({ success: false, error: 'Invalid phone number format' });
+    }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const existingUser = await User.findOne({ phone: cleanPhone }).select('role').lean();
+    if (existingUser && existingUser.role !== 'rider' && !(Array.isArray(existingUser.roles) && existingUser.roles.includes('rider'))) {
+      return res.status(409).json({ success: false, error: 'Phone number belongs to a different account role' });
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-    await OTP.deleteMany({ phone });
+    await OTP.deleteMany({ phone: cleanPhone, role: 'rider' });
     await OTP.create({
-      phone,
+      phone: cleanPhone,
       otp,
       expiresAt,
       role: 'rider',
       isUsed: false
     });
 
-    console.log(`📱 Rider OTP for ${phone}: ${otp}`);
+    if (process.env.NODE_ENV === 'development' && process.env.DEBUG_OTP === 'true') {
+      console.log(`📱 Rider OTP for ${cleanPhone}: ${otp}`);
+    }
 
     res.json({
       success: true,
       message: 'OTP resent successfully',
-      debug_otp: otp
+      ...(process.env.NODE_ENV === 'development' && process.env.DEBUG_OTP === 'true' ? { debug_otp: otp } : {})
     });
   } catch (err) {
     next(err);

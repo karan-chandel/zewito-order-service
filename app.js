@@ -127,12 +127,12 @@ app.use((req, res, next) => {
 });
 
 // ==================== CORE ORDER & DISPATCH DOMAIN ====================
-// Order lifecycle (customer, restaurant, rider dispatch)
+// Order lifecycle: mount rider dispatch routes before generic customer /:orderId capture
+app.use(`/api/${API_VERSION}/orders`, require('./src/routes/rider/orders'));
+app.use(`/api/${API_VERSION}/orders`, require('./src/routes/rider/location'));
 app.use(`/api/${API_VERSION}/orders`, require('./src/routes/customer/orders'));
 app.use(`/api/${API_VERSION}/orders`, require('./src/routes/restaurant/orders'));
 app.use(`/api/${API_VERSION}/restaurant/orders`, require('./src/routes/restaurant/orders'));
-app.use(`/api/${API_VERSION}/orders`, require('./src/routes/rider/orders'));
-app.use(`/api/${API_VERSION}/orders`, require('./src/routes/rider/location'));
 
 // Rider operations (dispatch status, vehicle, deliveries)
 app.use(`/api/${API_VERSION}/rider`, require('./src/routes/rider'));

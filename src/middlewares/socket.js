@@ -242,31 +242,15 @@ function initializeSocket(server) {
                 return next(new Error('Authentication token required'));
             }
 
-            const candidateSecrets = [
-                JWT_SECRET,
-                "your_super_secure_jwt_secret_key_here",
-                "your_jwt_secret_key",
-                "your_fallback_jwt_secret_key_here",
-            ].filter(Boolean);
-
-            let decoded = null;
-            let lastErr = null;
-            let isExpired = false;
-
-            for (const secret of candidateSecrets) {
-                try {
-                    decoded = jwt.verify(token, secret);
-                    break;
-                } catch (err) {
-                    if (err.name === "TokenExpiredError") {
-                        isExpired = true;
-                    }
-                    lastErr = err;
-                }
+            if (!JWT_SECRET) {
+                return next(new Error('Server authentication misconfigured'));
             }
 
-            if (!decoded) {
-                if (isExpired) {
+            let decoded = null;
+            try {
+                decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+            } catch (err) {
+                if (err.name === "TokenExpiredError") {
                     return next(new Error('Token expired'));
                 }
                 return next(new Error('Authentication failed: Invalid token'));
@@ -439,16 +423,34 @@ function initializeSocket(server) {
             next();
         } catch (err) {
             console.log('❌ SOCKET: Auth error:', err.message);
-            // ✅ FIX: Allow connection even on error for Admin UI
-            if (process.env.NODE_ENV === 'development') {
-                socket.userId = 'error-guest';
-                socket.userRole = 'guest';
-                socket.userName = 'Error Guest';
-                return next();
-            }
-            next(new Error('Authentication error'));
+            return next(new Error('Authentication error'));
         }
     });
+
+    async function resolveSocketRestaurantIds(socket) {
+        const ids = new Set();
+        if (socket.user?.restaurantId) ids.add(String(socket.user.restaurantId));
+        if (socket.userRole === 'restaurant' && socket.userId && mongoose.Types.ObjectId.isValid(String(socket.userId))) {
+            const owned = await Restaurant.find({
+                $or: [{ ownerId: socket.userId }, { createdBy: socket.userId }]
+            }).select('_id').lean();
+            owned.forEach((r) => ids.add(String(r._id)));
+        }
+        return ids;
+    }
+
+    async function canSocketAccessOrder(order, socket) {
+        if (!order || !socket?.userId) return false;
+        if (socket.isAdmin || ['admin', 'super_admin'].includes(socket.userRole)) return true;
+        const uid = String(socket.userId);
+        if (String(order.customerId?._id || order.customerId || '') === uid) return true;
+        if (String(order.riderId?._id || order.riderId || '') === uid) return true;
+        if (socket.userRole === 'restaurant') {
+            const restIds = await resolveSocketRestaurantIds(socket);
+            return restIds.has(String(order.restaurantId?._id || order.restaurantId || ''));
+        }
+        return false;
+    }
     // Handle new connections
     io.on('connection', (socket) => {
         console.log(`🔌 SOCKET: ${socket.userName} (${socket.userId}) connected as ${socket.userRole}`);
@@ -526,8 +528,12 @@ function initializeSocket(server) {
         // ✅ Order.js: New order received (from restaurant)
         socket.on('new_order_received', async (data) => {
             try {
-                if (socket.userRole !== 'restaurant' && !socket.isAdmin) {
+                if (!data || !data.restaurantId || (socket.userRole !== 'restaurant' && !socket.isAdmin)) {
                     return console.warn(`⚠️ [Security Alert] Blocked unauthorized new_order_received from role: ${socket.userRole}`);
+                }
+                if (!socket.isAdmin) {
+                    const ownedIds = await resolveSocketRestaurantIds(socket);
+                    if (!ownedIds.has(String(data.restaurantId))) return;
                 }
                 console.log(`🏪 SOCKET: Restaurant new order - ${data?.orderId}`);
 
@@ -550,8 +556,12 @@ function initializeSocket(server) {
         // ✅ Order.js: Order confirmed (to customer)
         socket.on('order_confirmed', async (data) => {
             try {
-                if (socket.userRole !== 'restaurant' && !socket.isAdmin) {
+                if (!data || (socket.userRole !== 'restaurant' && !socket.isAdmin)) {
                     return console.warn(`⚠️ [Security Alert] Blocked unauthorized order_confirmed from role: ${socket.userRole}`);
+                }
+                if (!socket.isAdmin && data.restaurantId) {
+                    const ownedIds = await resolveSocketRestaurantIds(socket);
+                    if (!ownedIds.has(String(data.restaurantId))) return;
                 }
                 console.log(`👤 SOCKET: Customer order confirmed - ${data?.orderId}`);
 
@@ -626,8 +636,12 @@ function initializeSocket(server) {
         // ✅ Order.js: Order status update
         socket.on('order_status_update', async (data) => {
             try {
-                if (!socket.userRole || !['restaurant', 'rider', 'admin'].includes(socket.userRole)) {
+                if (!data || !data.orderId || !socket.userRole || !['restaurant', 'rider', 'admin', 'super_admin'].includes(socket.userRole)) {
                     return console.warn(`⚠️ [Security Alert] Blocked unauthorized order_status_update from role: ${socket.userRole}`);
+                }
+                const targetOrder = await findOrderById(data.orderId);
+                if (!targetOrder || !(await canSocketAccessOrder(targetOrder, socket))) {
+                    return console.warn(`⚠️ [Security Alert] Blocked cross-tenant order_status_update for ${data.orderId}`);
                 }
                 console.log(`🔄 SOCKET: Order status update - ${data.orderId}: ${data.status}`);
 
@@ -673,9 +687,11 @@ function initializeSocket(server) {
         // ✅ Order.js: UI payment update (COD)
         socket.on('ui_payment_update', async (data) => {
             try {
-                if (!socket.userRole || !['rider', 'admin'].includes(socket.userRole)) {
+                if (!data || !data.orderId || !socket.userRole || !['rider', 'admin', 'super_admin'].includes(socket.userRole)) {
                     return console.warn(`⚠️ [Security Alert] Blocked unauthorized ui_payment_update from role: ${socket.userRole}`);
                 }
+                const targetOrder = await findOrderById(data.orderId);
+                if (!targetOrder || !(await canSocketAccessOrder(targetOrder, socket))) return;
                 console.log(`💳 SOCKET: UI payment update - ${data.orderId}`);
 
                 io.to(`user_${data.customerId}`).emit('payment_status_changed', {
@@ -693,21 +709,24 @@ function initializeSocket(server) {
 
         // ✅ Customer/Rider: Join order tracking room
         socket.on('join_order_tracking', async (data) => {
-            const { orderId } = data;
-            if (orderId) {
+            const orderId = data?.orderId;
+            if (!orderId) return;
+            try {
+                const order = await findOrderById(orderId);
+                if (!order || !(await canSocketAccessOrder(order, socket))) {
+                    socket.emit('error', { message: 'Not authorized to track this order' });
+                    return;
+                }
+
                 socket.join(`order_${orderId}`);
                 console.log(`📍 SOCKET: ${socket.userName} joined order tracking room: ${orderId}`);
 
-                // If orderId is a custom string, also join MongoDB _id room (and vice-versa)
-                try {
-                    const order = await findOrderById(orderId);
-                    if (order && order._id && order._id.toString() !== String(orderId)) {
-                        socket.join(`order_${order._id}`);
-                    }
-                    if (order && order.orderId && order.orderId !== String(orderId)) {
-                        socket.join(`order_${order.orderId}`);
-                    }
-                } catch (e) {}
+                if (order._id && order._id.toString() !== String(orderId)) {
+                    socket.join(`order_${order._id}`);
+                }
+                if (order.orderId && order.orderId !== String(orderId)) {
+                    socket.join(`order_${order.orderId}`);
+                }
 
                 // Instantly send latest cached tracking coordinates without waiting for next geoping
                 try {
@@ -730,12 +749,12 @@ function initializeSocket(server) {
                 } catch (cacheErr) {
                     // Non-blocking
                 }
-            }
+            } catch (e) {}
         });
 
         // ✅ Customer/Rider: Leave order tracking room
         socket.on('leave_order_tracking', (data) => {
-            const { orderId } = data;
+            const orderId = data?.orderId;
             if (orderId) {
                 socket.leave(`order_${orderId}`);
                 console.log(`📍 SOCKET: ${socket.userName} left order tracking room: ${orderId}`);
@@ -745,7 +764,7 @@ function initializeSocket(server) {
         // ✅ HIGH-THROUGHPUT: Rider app location update (Redis Geospatial + Write-Behind Throttling)
         const handleRiderLocationBroadcast = async (data) => {
             try {
-                if (!data) return;
+                if (!data || (socket.userRole !== 'rider' && !socket.isAdmin)) return;
                 const orderId = data.orderId;
                 const rawLat = data.lat ?? data.latitude ?? data.location?.lat ?? data.currentLocation?.lat;
                 const rawLng = data.lng ?? data.longitude ?? data.location?.lng ?? data.currentLocation?.lng;
@@ -768,17 +787,20 @@ function initializeSocket(server) {
                     return;
                 }
 
-                const riderIdStr = String(data.riderId || socket.userId);
+                const riderIdStr = socket.isAdmin && data.riderId ? String(data.riderId) : String(socket.userId);
                 let effectiveOrder = null;
                 let effectiveOrderId = orderId ? String(orderId) : '';
                 if (!effectiveOrderId) {
                     const riderDoc = await Rider.findById(riderIdStr).select('currentOrder name').lean();
                     if (riderDoc?.currentOrder) {
-                        effectiveOrder = await Order.findById(riderDoc.currentOrder).select('_id orderId customerId restaurantId').lean();
+                        effectiveOrder = await Order.findById(riderDoc.currentOrder).select('_id orderId customerId restaurantId riderId').lean();
                         effectiveOrderId = effectiveOrder?.orderId || String(riderDoc.currentOrder);
                     }
                 } else {
                     effectiveOrder = await findOrderById(effectiveOrderId);
+                    if (effectiveOrder && !socket.isAdmin && String(effectiveOrder.riderId?._id || effectiveOrder.riderId || '') !== riderIdStr) {
+                        return;
+                    }
                 }
 
                 // 1. Instant Redis Geospatial index & cache update (< 1ms)
@@ -884,11 +906,12 @@ function initializeSocket(server) {
         // ✅ Restaurant: Mark order as ready for pickup
         socket.on('order_ready_for_pickup', async (data) => {
             try {
+                if (!data?.orderId || (socket.userRole !== 'restaurant' && !socket.isAdmin)) return;
                 const { orderId } = data;
                 console.log(`📦 SOCKET: Order ${orderId} ready for pickup`);
 
                 const order = await findOrderById(orderId);
-                if (!order) return;
+                if (!order || !(await canSocketAccessOrder(order, socket))) return;
 
                 io.to('riders_room').emit('new_order_available', {
                     orderId,
@@ -927,6 +950,9 @@ function initializeSocket(server) {
         // 'new_delivery_opportunity' event handler add 
         socket.on('new_delivery_opportunity', async (data) => {
             try {
+                if (!data?.orderId || (socket.userRole !== 'restaurant' && !socket.isAdmin)) return;
+                const order = await findOrderById(data.orderId);
+                if (!order || !(await canSocketAccessOrder(order, socket))) return;
                 console.log(`📦 SOCKET: New delivery opportunity - ${data.orderId}`);
 
                 // Broadcast to all riders in riders_room
@@ -949,12 +975,13 @@ function initializeSocket(server) {
         // ✅ Status update notification handler
         socket.on('order_status_update_notification', async (data) => {
             try {
+                if (!data?.orderId || !['restaurant', 'rider', 'admin', 'super_admin'].includes(socket.userRole)) return;
                 const { orderId, status, customerId, restaurantId, riderId } = data;
 
                 console.log(`🔄 SOCKET: Processing status notification for order ${orderId}: ${status}`);
 
                 const order = await findOrderById(orderId);
-                if (!order) return;
+                if (!order || !(await canSocketAccessOrder(order, socket))) return;
 
                 if (customerId) {
                     await createNotification({
@@ -1050,12 +1077,14 @@ function initializeSocket(server) {
         // ✅ Rider.js: Rider availability update
         socket.on('rider_availability_updated', async (data) => {
             try {
-                console.log(`🏍️ SOCKET: Rider availability update - ${data.riderName}`);
+                if (!data || (socket.userRole !== 'rider' && !socket.isAdmin)) return;
+                const riderId = socket.isAdmin && data.riderId ? data.riderId : socket.userId;
+                console.log(`🏍️ SOCKET: Rider availability update - ${data.riderName || socket.userName}`);
 
                 io.to('admin_dashboard_room').emit('admin_rider_status_update', {
                     type: 'rider_availability',
-                    riderId: data.riderId,
-                    riderName: data.riderName,
+                    riderId,
+                    riderName: data.riderName || socket.userName,
                     isOnline: data.isOnline,
                     isAvailable: data.isAvailable,
                     timestamp: new Date()
@@ -1069,28 +1098,32 @@ function initializeSocket(server) {
         // ✅ Rider.js: Rider location update (Redis Geospatial + Write-Behind Throttling)
         socket.on('rider_location_updated', async (data) => {
             try {
-                if (!data || !data.riderId || !data.location) return;
+                if (!data || !data.location || (socket.userRole !== 'rider' && !socket.isAdmin)) return;
+                const effectiveRiderId = socket.isAdmin && data.riderId ? String(data.riderId) : String(socket.userId);
 
                 const numericLat = parseFloat(data.location.lat);
                 const numericLng = parseFloat(data.location.lng);
+                if (isNaN(numericLat) || isNaN(numericLng) || numericLat < -90 || numericLat > 90 || numericLng < -180 || numericLng > 180) {
+                    return;
+                }
 
                 // 1. Instant Redis Geospatial update
                 recordRiderLocation({
-                    riderId: data.riderId,
+                    riderId: effectiveRiderId,
                     lat: numericLat,
                     lng: numericLng,
                     address: data.address,
-                    riderName: data.riderName || 'Delivery Partner'
+                    riderName: data.riderName || socket.userName || 'Delivery Partner'
                 }).catch(() => {});
 
                 // 2. Broadcast to rider and tracking rooms
-                const rider = await Rider.findById(data.riderId);
+                const rider = await Rider.findById(effectiveRiderId);
                 if (rider && rider.currentOrder) {
                     const order = await Order.findById(rider.currentOrder);
                     if (order) {
                         const trackingPayload = {
                             orderId: order.orderId,
-                            riderId: data.riderId,
+                            riderId: effectiveRiderId,
                             riderName: rider.name,
                             lat: numericLat,
                             lng: numericLng,
@@ -1107,7 +1140,7 @@ function initializeSocket(server) {
 
                         // Cache order tracking in Redis as well
                         recordRiderLocation({
-                            riderId: data.riderId,
+                            riderId: effectiveRiderId,
                             lat: numericLat,
                             lng: numericLng,
                             address: data.address,
@@ -1118,8 +1151,8 @@ function initializeSocket(server) {
                 }
 
                 // 3. Write-Behind Throttling to MongoDB (at most once per 15s)
-                if (shouldPersistToDb(data.riderId, 15000)) {
-                    Rider.findByIdAndUpdate(data.riderId, {
+                if (shouldPersistToDb(effectiveRiderId, 15000)) {
+                    Rider.findByIdAndUpdate(effectiveRiderId, {
                         currentLocation: {
                             lat: numericLat,
                             lng: numericLng,
@@ -1137,6 +1170,9 @@ function initializeSocket(server) {
         // ✅ Rider.js: Order assigned to rider
         socket.on('order_assigned_to_rider', async (data) => {
             try {
+                if (!data?.orderId || !['rider', 'restaurant', 'admin', 'super_admin'].includes(socket.userRole)) return;
+                const order = await findOrderById(data.orderId);
+                if (!order || !(await canSocketAccessOrder(order, socket))) return;
                 console.log(`✅ SOCKET: Order assigned to rider - ${data.orderId}`);
 
                 if (data.customerId) {
@@ -1179,6 +1215,9 @@ function initializeSocket(server) {
         // ✅ Rider.js: Order accepted (notify other riders)
         socket.on('order_accepted', async (data) => {
             try {
+                if (!data?.orderId || !['rider', 'admin', 'super_admin'].includes(socket.userRole)) return;
+                const order = await findOrderById(data.orderId);
+                if (!order || !(await canSocketAccessOrder(order, socket))) return;
                 console.log(`🏍️ SOCKET: Order accepted by rider - ${data.orderId}`);
 
                 io.to('riders_room').emit('order_no_longer_available', {
@@ -1233,6 +1272,9 @@ function initializeSocket(server) {
         // ✅ Rider.js: Payment update (COD orders)
         socket.on('payment_update', async (data) => {
             try {
+                if (!data?.orderId || !['rider', 'admin', 'super_admin'].includes(socket.userRole)) return;
+                const order = await findOrderById(data.orderId);
+                if (!order || !(await canSocketAccessOrder(order, socket))) return;
                 console.log(`💳 SOCKET: Payment update - Order ${data.orderId}`);
 
                 if (data.customerId) {
@@ -1254,10 +1296,14 @@ function initializeSocket(server) {
         socket.on('mark_notification_read', async (data) => {
             try {
                 const Notification = require('../models/Notification');
-                const { notificationId } = data;
+                const notificationId = data?.notificationId;
+                if (!notificationId || !mongoose.Types.ObjectId.isValid(String(notificationId))) {
+                    socket.emit('error', { message: 'Invalid notificationId' });
+                    return;
+                }
 
-                const notification = await Notification.findByIdAndUpdate(
-                    notificationId,
+                const notification = await Notification.findOneAndUpdate(
+                    { _id: notificationId, userId: socket.userId },
                     { read: true, readAt: new Date() },
                     { new: true }
                 );
@@ -1306,9 +1352,16 @@ function initializeSocket(server) {
         // ✅ Delete notification
         socket.on('delete_notification', async (data) => {
             try {
-                const { notificationId } = data;
+                const notificationId = data?.notificationId;
+                if (!notificationId || !mongoose.Types.ObjectId.isValid(String(notificationId))) {
+                    socket.emit('error', { message: 'Invalid notificationId' });
+                    return;
+                }
 
-                const notification = await Notification.findByIdAndDelete(notificationId);
+                const notification = await Notification.findOneAndDelete({
+                    _id: notificationId,
+                    userId: socket.userId,
+                });
 
                 if (!notification) {
                     socket.emit('error', { message: 'Notification not found' });

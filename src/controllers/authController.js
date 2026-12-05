@@ -620,9 +620,10 @@ exports.rateRestaurant = async (req, res, next) => {
   try {
     const { restaurantId, rating, review, orderId } = req.body;
     const userId = req.user._id;
+    const numericRating = Number(rating);
 
-    if (!restaurantId || !rating)
-      return res.status(400).json({ success: false, error: "Restaurant ID and rating are required" });
+    if (!restaurantId || rating === undefined || !Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5)
+      return res.status(400).json({ success: false, error: "Valid restaurantId and rating (1-5) are required" });
 
     const customer = await Customer.findById(userId);
     if (!customer)
@@ -631,14 +632,22 @@ exports.rateRestaurant = async (req, res, next) => {
     const order = await Order.findOne({
       orderId,
       customerId: userId,
+      restaurantId,
       status: "delivered",
     });
 
     if (!order)
-      return res.status(400).json({ success: false, error: "Invalid or undelivered order" });
+      return res.status(400).json({ success: false, error: "Invalid or undelivered order for this restaurant" });
+
+    if (order.restaurantRating !== undefined && order.restaurantRating !== null) {
+      return res.status(400).json({
+        success: false,
+        error: "You have already rated this restaurant for this order",
+      });
+    }
 
     const alreadyRated = customer.reviews.find(
-      (r) => r.orderId === orderId && r.restaurantId?.toString() === restaurantId
+      (r) => r.orderId === orderId && r.restaurantId?.toString() === String(restaurantId)
     );
 
     if (alreadyRated)
@@ -654,35 +663,35 @@ exports.rateRestaurant = async (req, res, next) => {
     restaurant.rating.reviews.push({
       customerId: userId,
       orderId,
-      rating,
-      review,
+      rating: numericRating,
+      review: typeof review === 'string' ? review : '',
       createdAt: new Date(),
     });
 
     restaurant.rating.count += 1;
     restaurant.rating.average =
-      (restaurant.rating.average * (restaurant.rating.count - 1) + rating) /
-      restaurant.rating.count;
+      Math.round(((restaurant.rating.average * (restaurant.rating.count - 1) + numericRating) /
+      restaurant.rating.count) * 10) / 10;
 
     await restaurant.save();
 
     customer.reviews.push({
       orderId,
       restaurantId,
-      rating,
-      review,
+      rating: numericRating,
+      review: typeof review === 'string' ? review : '',
     });
     await customer.save();
 
-    order.restaurantRating = rating;
-    order.restaurantReview = review;
+    order.restaurantRating = numericRating;
+    order.restaurantReview = typeof review === 'string' ? review : '';
     await order.save();
 
     catalogClient.syncRestaurantReview(restaurantId, {
       customerId: userId,
       orderId,
-      rating,
-      review: review || "",
+      rating: numericRating,
+      review: typeof review === 'string' ? review : "",
     }).catch(() => {});
 
     res.json({
@@ -705,9 +714,10 @@ exports.rateRider = async (req, res, next) => {
   try {
     const { riderId, rating, review, orderId } = req.body;
     const userId = req.user._id;
+    const numericRating = Number(rating);
 
-    if (!riderId || !rating)
-      return res.status(400).json({ success: false, error: "Rider ID and rating are required" });
+    if (!riderId || rating === undefined || !Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5)
+      return res.status(400).json({ success: false, error: "Valid riderId and rating (1-5) are required" });
 
     const customer = await Customer.findById(userId);
     if (!customer)
@@ -716,11 +726,19 @@ exports.rateRider = async (req, res, next) => {
     const order = await Order.findOne({
       orderId,
       customerId: userId,
+      riderId,
       status: "delivered",
     });
 
     if (!order)
-      return res.status(400).json({ success: false, error: "Invalid or undelivered order" });
+      return res.status(400).json({ success: false, error: "Invalid or undelivered order for this rider" });
+
+    if (order.riderRating !== undefined && order.riderRating !== null) {
+      return res.status(400).json({
+        success: false,
+        error: "You have already rated this rider for this order",
+      });
+    }
 
     const rider = await Rider.findById(riderId);
     if (!rider)
@@ -739,14 +757,14 @@ exports.rateRider = async (req, res, next) => {
     rider.ratings.push({
       customerId: userId,
       orderId,
-      rating,
-      feedback: review,
+      rating: numericRating,
+      feedback: typeof review === 'string' ? review : '',
       createdAt: new Date(),
     });
 
     const total = rider.totalRatings + 1;
     rider.averageRating =
-      (rider.averageRating * rider.totalRatings + rating) / total;
+      Math.round(((rider.averageRating * rider.totalRatings + numericRating) / total) * 10) / 10;
     rider.totalRatings = total;
 
     await rider.save();
@@ -754,13 +772,13 @@ exports.rateRider = async (req, res, next) => {
     customer.reviews.push({
       orderId,
       riderId,
-      rating,
-      review,
+      rating: numericRating,
+      review: typeof review === 'string' ? review : '',
     });
     await customer.save();
 
-    order.riderRating = rating;
-    order.riderReview = review;
+    order.riderRating = numericRating;
+    order.riderReview = typeof review === 'string' ? review : '';
     await order.save();
 
     res.json({

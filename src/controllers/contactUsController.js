@@ -68,7 +68,7 @@ exports.submitContactUsWithAttachment = async (req, res, next) => {
 
     // Validation
     if (!name || !email || !phone || !subject || !message) {
-      if (req.file) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
       return res.status(400).json({
@@ -80,7 +80,7 @@ exports.submitContactUsWithAttachment = async (req, res, next) => {
     // Email validation
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(email)) {
-      if (req.file) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
       return res.status(400).json({
@@ -127,7 +127,7 @@ exports.submitContactUsWithAttachment = async (req, res, next) => {
     });
 
   } catch (err) {
-    if (req.file) {
+    if (req.file?.path && fs.existsSync(req.file.path)) {
       fs.unlinkSync(req.file.path);
     }
     next(err);

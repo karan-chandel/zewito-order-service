@@ -4,17 +4,24 @@ const riderController = require('../../controllers/riderController');
 const { auth, requireRole } = require('../../middlewares/auth');
 
 router.use(auth);
-router.use(requireRole(['rider', 'admin', 'super_admin']));
 
-router.get('/available', riderController.getAvailableOrders);
+const riderRoles = requireRole(['rider', 'admin', 'super_admin']);
+const allowRestaurantStatusFallthrough = (req, res, next) => {
+  if (req.user?.role === 'restaurant') {
+    return next('router');
+  }
+  return next();
+};
+
+router.get('/available', riderRoles, riderController.getAvailableOrders);
 router.route('/:orderId/accept')
-  .put(riderController.acceptOrder)
-  .post(riderController.acceptOrder);
-router.post('/:orderId/pickup', riderController.pickupOrderWithOtp);
-router.get('/accepted', riderController.getAcceptedOrders);
-router.get('/current', riderController.getCurrentOrders);
+  .put(riderRoles, riderController.acceptOrder)
+  .post(riderRoles, riderController.acceptOrder);
+router.post('/:orderId/pickup', riderRoles, riderController.pickupOrderWithOtp);
+router.get('/accepted', riderRoles, riderController.getAcceptedOrders);
+router.get('/current', riderRoles, riderController.getCurrentOrders);
 router.route('/:orderId/status')
-  .put(riderController.updateOrderStatusByRider)
-  .patch(riderController.updateOrderStatusByRider);
+  .put(allowRestaurantStatusFallthrough, riderRoles, riderController.updateOrderStatusByRider)
+  .patch(allowRestaurantStatusFallthrough, riderRoles, riderController.updateOrderStatusByRider);
 
 module.exports = router;

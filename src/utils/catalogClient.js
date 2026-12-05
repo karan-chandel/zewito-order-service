@@ -170,7 +170,16 @@ const localValidateCart = async ({ restaurantId, items, couponCode, userId = nul
     }
   }
 
-  if (restaurant && restaurant.isActive === false) {
+  if (!restaurant) {
+    return {
+      success: true,
+      isValid: false,
+      reason: "RESTAURANT_NOT_FOUND",
+      message: "Restaurant not found",
+    };
+  }
+
+  if (restaurant.isActive === false) {
     return {
       success: true,
       isValid: false,

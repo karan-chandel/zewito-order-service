@@ -1,5 +1,7 @@
 const dns = require("dns");
-dns.setServers(["8.8.8.8", "1.1.1.1"]);
+try {
+  dns.setServers(["8.8.8.8", "1.1.1.1"]);
+} catch (_) {}
 
 const mongoose = require("mongoose");
 const { createServer } = require("http");
@@ -28,12 +30,14 @@ async function main() {
     const initializeSocket = require('./src/middlewares/socket');
     const io = initializeSocket(server);
 
-    // Enable Admin UI in development
-    const { instrument } = require("@socket.io/admin-ui");
-    instrument(io, {
-      auth: false, 
-      mode: "development", 
-    });
+    // Enable Socket.IO Admin UI only in explicit local development
+    if (process.env.NODE_ENV === "development") {
+      const { instrument } = require("@socket.io/admin-ui");
+      instrument(io, {
+        auth: false,
+        mode: "development",
+      });
+    }
 
     // Make io accessible to routes
     app.set("io", io);

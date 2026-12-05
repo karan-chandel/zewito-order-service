@@ -231,7 +231,7 @@ router.put("/:ticketId/assign-self", auth, requireRole(["admin", "support"]), as
 router.put("/:ticketId/status", auth, requireRole(["admin", "support"]), async (req, res, next) => {
   try {
     const { ticketId } = req.params;
-    const { status, note } = req.body; r
+    const { status, note } = req.body;
 
     // Admin/Support cannot close tickets
     const allowedStatuses = [TICKET_STATUS.OPEN, TICKET_STATUS.IN_PROGRESS,
