@@ -73,15 +73,40 @@ const orderSchema = new mongoose.Schema({
     variant: Object,
     addons: [Object],
     specialInstructions: String,
-    isVeg: Boolean
+    isVeg: Boolean,
+    isFreebie: { type: Boolean, default: false }
   }],
 
   subtotal: { type: Number, required: true },
   deliveryFee: { type: Number, default: 0 },
   tax: { type: Number, default: 0 },
    coupon: {
+    couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon' },
     code: String,
     discountAmount: Number
+  },
+  appliedOfferId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Coupon',
+    default: null,
+    index: true
+  },
+  offerSnapshot: {
+    couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon' },
+    code: String,
+    offerType: { type: String, enum: ['PROMO_CODE', 'FREEBIE'] },
+    discountType: String,
+    discountValue: Number,
+    discountAmount: { type: Number, default: 0 },
+    freebieItemId: { type: mongoose.Schema.Types.ObjectId, ref: 'MenuItem' },
+    freebieName: String,
+    freebieQuantity: { type: Number, default: 0 },
+    freebieValue: { type: Number, default: 0 },
+    restaurantSharePercent: { type: Number, default: 100 },
+    platformSharePercent: { type: Number, default: 0 },
+    restaurantCostShare: { type: Number, default: 0 },
+    platformCostShare: { type: Number, default: 0 },
+    title: String
   },
   finalAmount: { type: Number, required: true },
 
@@ -206,7 +231,9 @@ orderSchema.pre('save', function (next) {
 orderSchema.index({ status: 1 });
 orderSchema.index({ riderId: 1, status: 1 });
 orderSchema.index({ customerId: 1, createdAt: -1 });
+orderSchema.index({ customerId: 1, restaurantId: 1, status: 1 });
 orderSchema.index({ restaurantId: 1, status: 1, createdAt: -1 });
+orderSchema.index({ restaurantId: 1, appliedOfferId: 1, status: 1, createdAt: -1 });
 orderSchema.index({ "deliveryAddress.coordinates.lat": 1, "deliveryAddress.coordinates.lng": 1 });
 
 module.exports = mongoose.model('Order', orderSchema);

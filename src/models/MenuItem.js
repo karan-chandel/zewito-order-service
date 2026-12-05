@@ -45,6 +45,11 @@ const menuItemSchema = new mongoose.Schema({
     type: Boolean, 
     default: true 
   },
+  isMRP: {
+    type: Boolean,
+    default: false
+  },
+  discountedPrice: Number,
   ingredients: [String],
   restaurantId: { 
     type: mongoose.Schema.Types.ObjectId, 

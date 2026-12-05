@@ -3,8 +3,8 @@ dns.setServers(["8.8.8.8", "1.1.1.1"]);
 
 const mongoose = require('mongoose');
 require('dotenv').config();
-const User = require('./models/User');
-const Rider = require('./models/Rider');
+const User = require('./src/models/User');
+const Rider = require('./src/models/Rider');
 
 const MDB_URI = process.env.MDB_URI;
 

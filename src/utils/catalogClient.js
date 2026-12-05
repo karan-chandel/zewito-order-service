@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const http = require("http");
 const https = require("https");
 const { URL } = require("url");
@@ -5,6 +6,7 @@ const { CATALOG_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require("../config/conf
 const Restaurant = require("../models/Restaurant");
 const MenuItem = require("../models/MenuItem");
 const Coupon = require("../models/Coupon");
+const Order = require("../models/Order");
 
 /**
  * Universal HTTP POST helper using built-in Node modules or fetch
@@ -80,8 +82,57 @@ const postJson = async (urlStr, payload, headers = {}, timeoutMs = 25000) => {
  * Used if Catalog Service is offline, restarting, or unreachable.
  * Mirrors the authoritative logic of Catalog Microservice.
  */
-const localValidateCart = async ({ restaurantId, items, couponCode }) => {
+const localValidateCart = async ({ restaurantId, items, couponCode, userId = null, couponOptOut = false }) => {
   console.warn("⚠️ [CatalogClient] Using LOCAL DB fallback for cart validation");
+
+  if (!restaurantId || !mongoose.Types.ObjectId.isValid(String(restaurantId))) {
+    return {
+      success: true,
+      isValid: false,
+      reason: "RESTAURANT_NOT_FOUND",
+      message: "Invalid restaurantId",
+    };
+  }
+
+  if (couponCode !== undefined && couponCode !== null && typeof couponCode !== "string") {
+    return {
+      success: true,
+      isValid: false,
+      reason: "COUPON_INVALID",
+      message: "couponCode must be a string",
+    };
+  }
+
+  const paidInputItems = (items || []).filter((item) => item && item.isFreebie !== true);
+  if (paidInputItems.length === 0) {
+    return {
+      success: true,
+      isValid: false,
+      reason: "ITEM_NOT_FOUND",
+      message: "Cart items are required",
+    };
+  }
+
+  for (const item of paidInputItems) {
+    const id = String(item.itemId || item.menuItemId || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return {
+        success: true,
+        isValid: false,
+        reason: "ITEM_NOT_FOUND",
+        message: `Invalid menu item ID: ${id}`,
+      };
+    }
+    const parsedQty = Number(item.quantity);
+    if (!Number.isInteger(parsedQty) || parsedQty < 1 || parsedQty > 100) {
+      return {
+        success: true,
+        isValid: false,
+        reason: "INVALID_QUANTITY",
+        message: "Item quantity must be an integer between 1 and 100",
+      };
+    }
+  }
 
   let restaurant = await Restaurant.findById(restaurantId);
   if (!restaurant) {
@@ -137,14 +188,15 @@ const localValidateCart = async ({ restaurantId, items, couponCode }) => {
     };
   }
 
-  const menuItemIds = items.map((i) => i.itemId || i.menuItemId).filter(Boolean);
+  const menuItemIds = paidInputItems.map((i) => i.itemId || i.menuItemId).filter(Boolean);
   const menuItems = await MenuItem.find({ _id: { $in: menuItemIds } });
   const menuItemMap = new Map(menuItems.map((m) => [m._id.toString(), m]));
 
   let subtotal = 0;
+  let eligibleSubtotal = 0;
   const verifiedItems = [];
 
-  for (const item of items) {
+  for (const item of paidInputItems) {
     const id = (item.itemId || item.menuItemId || "").toString();
     const menuItem = menuItemMap.get(id);
 
@@ -205,15 +257,19 @@ const localValidateCart = async ({ restaurantId, items, couponCode }) => {
       }
     }
 
-    const quantity = Number(item.quantity) > 0 ? Number(item.quantity) : 1;
+    const quantity = Number(item.quantity);
     const itemLineTotal = unitPrice * quantity;
     subtotal += itemLineTotal;
+    if (!menuItem.isMRP) {
+      eligibleSubtotal += itemLineTotal;
+    }
 
     verifiedItems.push({
       itemId: menuItem._id,
       nameSnapshot: menuItem.name,
       priceSnapshot: menuItem.discountedPrice || menuItem.price,
       isVeg: menuItem.isVeg,
+      isMRP: Boolean(menuItem.isMRP),
       variantSnapshot,
       modifierSnapshots,
       finalUnitTotal: unitPrice,
@@ -233,37 +289,176 @@ const localValidateCart = async ({ restaurantId, items, couponCode }) => {
     };
   }
 
-  // Validate Coupon
+  // Validate Coupon / Auto-Apply Offer
   let discountApplied = 0;
+  let freebieItem = null;
   let couponSnapshot = null;
 
-  if (couponCode) {
-    const coupon = await Coupon.findOne({
-      code: couponCode.toUpperCase(),
-      restaurantId,
-      isActive: true,
-      expiryDate: { $gte: new Date() },
-    });
+  const roundCurrency = (v) => Math.round((Number(v) || 0) * 100) / 100;
+  const now = new Date();
+  const normalizedCode = couponCode ? String(couponCode).trim().toUpperCase() : null;
 
-    if (coupon && coupon.usedCount < (coupon.usageLimit || Infinity)) {
-      if (subtotal >= (coupon.minOrderAmount || 0)) {
-        if (coupon.discountType === "percentage") {
-          discountApplied = (subtotal * coupon.discountValue) / 100;
-          if (coupon.maxDiscount) {
-            discountApplied = Math.min(discountApplied, coupon.maxDiscount);
-          }
-        } else {
-          discountApplied = Math.min(coupon.discountValue, subtotal);
-        }
-        couponSnapshot = {
-          couponId: coupon._id,
-          code: coupon.code,
-          discountType: coupon.discountType,
-          discountValue: coupon.discountValue,
-          discountApplied,
+  const candidateCoupons = await Coupon.find({
+    restaurantId,
+    status: { $in: ["ACTIVE", "SCHEDULED"] },
+    isActive: { $ne: false },
+  }).populate("freebieItemId", "name price discountedPrice isAvailable isVeg restaurantId");
+
+  const hasNewUserOffer = candidateCoupons.some((c) => c.targetAudience === "NEW_USERS");
+  const pastOrdersCount =
+    userId && hasNewUserOffer
+      ? await Order.countDocuments({
+          customerId: userId,
+          restaurantId,
+          status: { $nin: ["cancelled", "failed"] },
+        })
+      : 0;
+  const isNewUser = pastOrdersCount === 0;
+
+  let chosenCoupon = null;
+  let chosenBenefit = { savings: 0, cashDiscount: 0, freebieValue: 0, freebieDoc: null };
+
+  for (const c of candidateCoupons) {
+    if (normalizedCode && c.code !== normalizedCode) continue;
+    if (!normalizedCode && (couponOptOut || c.autoApply === false)) continue;
+
+    const liveCheck = typeof c.getLiveCheckResult === "function" ? c.getLiveCheckResult(now) : { live: true };
+    if (!liveCheck.live) {
+      if (normalizedCode) {
+        return { success: true, isValid: false, reason: liveCheck.reason, message: liveCheck.message };
+      }
+      continue;
+    }
+
+    if (c.targetAudience === "NEW_USERS" && !isNewUser) {
+      if (normalizedCode) {
+        return {
+          success: true,
+          isValid: false,
+          reason: "NEW_USERS_ONLY",
+          message: "This offer is valid for first-time restaurant orders only",
         };
       }
+      continue;
     }
+
+    if (userId && c.perUserLimit && c.perUserLimit > 0) {
+      const usedByUser = await Order.countDocuments({
+        customerId: userId,
+        status: { $nin: ["cancelled", "failed"] },
+        $or: [{ appliedOfferId: c._id }, { "coupon.couponId": c._id }],
+      });
+      if (usedByUser >= c.perUserLimit) {
+        if (normalizedCode) {
+          return {
+            success: true,
+            isValid: false,
+            reason: "USER_LIMIT_EXCEEDED",
+            message: "You have already reached the usage limit for this coupon",
+          };
+        }
+        continue;
+      }
+    }
+
+    if (eligibleSubtotal <= 0 || eligibleSubtotal < (c.minOrderAmount || 0)) {
+      if (normalizedCode) {
+        return {
+          success: true,
+          isValid: false,
+          reason: eligibleSubtotal <= 0 ? "MRP_ITEMS_EXCLUDED" : "MIN_ORDER_NOT_MET",
+          message:
+            eligibleSubtotal <= 0
+              ? "Offers are not applicable on MRP items"
+              : `Minimum eligible order amount is ₹${c.minOrderAmount || 0}`,
+        };
+      }
+      continue;
+    }
+
+    const isFreebie = c.offerType === "FREEBIE" || c.discountType === "freebie";
+    let cashDiscount = 0;
+    let freebieValue = 0;
+    let freebieDoc = null;
+
+    if (isFreebie) {
+      freebieDoc = c.freebieItemId;
+      if (
+        !freebieDoc ||
+        freebieDoc.isAvailable === false ||
+        String(freebieDoc.restaurantId) !== String(restaurantId)
+      ) {
+        if (normalizedCode) {
+          return {
+            success: true,
+            isValid: false,
+            reason: "FREEBIE_UNAVAILABLE",
+            message: "Freebie item is currently unavailable",
+          };
+        }
+        continue;
+      }
+      const unitP = Number(freebieDoc.discountedPrice || freebieDoc.price || 0);
+      freebieValue = roundCurrency(unitP * Math.max(1, Number(c.freebieQuantity || 1)));
+    } else if (c.discountType === "percentage") {
+      cashDiscount = (eligibleSubtotal * c.discountValue) / 100;
+      if (c.maxDiscount) cashDiscount = Math.min(cashDiscount, c.maxDiscount);
+      cashDiscount = roundCurrency(Math.min(eligibleSubtotal, Math.max(0, cashDiscount)));
+    } else {
+      cashDiscount = roundCurrency(Math.min(c.discountValue, eligibleSubtotal));
+    }
+
+    const savings = isFreebie ? freebieValue : cashDiscount;
+    if (savings > chosenBenefit.savings) {
+      chosenCoupon = c;
+      chosenBenefit = { savings, cashDiscount, freebieValue, freebieDoc };
+    }
+  }
+
+  if (normalizedCode && !chosenCoupon) {
+    return {
+      success: true,
+      isValid: false,
+      reason: "COUPON_NOT_FOUND",
+      message: "Invalid or expired coupon",
+    };
+  }
+
+  if (chosenCoupon) {
+    const isFreebie = chosenCoupon.offerType === "FREEBIE" || chosenCoupon.discountType === "freebie";
+    discountApplied = chosenBenefit.cashDiscount;
+    if (isFreebie && chosenBenefit.freebieDoc) {
+      freebieItem = {
+        couponId: chosenCoupon._id,
+        menuItemId: chosenBenefit.freebieDoc._id,
+        name: chosenBenefit.freebieDoc.name,
+        quantity: Math.max(1, Number(chosenCoupon.freebieQuantity || 1)),
+        price: 0,
+        originalPrice: Number(chosenBenefit.freebieDoc.discountedPrice || chosenBenefit.freebieDoc.price || 0),
+        isVeg: chosenBenefit.freebieDoc.isVeg !== false,
+        isFreebie: true,
+      };
+    }
+    couponSnapshot = {
+      couponId: chosenCoupon._id,
+      code: chosenCoupon.code,
+      offerType: isFreebie ? "FREEBIE" : "PROMO_CODE",
+      discountType: chosenCoupon.discountType,
+      discountValue: chosenCoupon.discountValue || 0,
+      discountApplied,
+      freebieItemId: freebieItem?.menuItemId || null,
+      freebieName: freebieItem?.name || null,
+      freebieQuantity: freebieItem?.quantity || 0,
+      freebieValue: chosenBenefit.freebieValue,
+      restaurantSharePercent: chosenCoupon.restaurantSharePercent ?? 100,
+      platformSharePercent: chosenCoupon.platformSharePercent ?? 0,
+      targetAudience: chosenCoupon.targetAudience || "ALL_USERS",
+      perUserLimit: chosenCoupon.perUserLimit || null,
+      title:
+        typeof chosenCoupon.getDisplayTitle === "function"
+          ? chosenCoupon.getDisplayTitle(freebieItem?.name)
+          : chosenCoupon.code,
+    };
   }
 
   const restaurantSnapshot = {
@@ -281,9 +476,11 @@ const localValidateCart = async ({ restaurantId, items, couponCode }) => {
     success: true,
     isValid: true,
     isOpen: restaurant.isOpen,
-    subtotal: Math.round(subtotal * 100) / 100,
-    discountApplied: Math.round(discountApplied * 100) / 100,
+    subtotal: roundCurrency(subtotal),
+    eligibleSubtotal: roundCurrency(eligibleSubtotal),
+    discountApplied: roundCurrency(discountApplied),
     verifiedItems,
+    freebieItem,
     couponSnapshot,
     restaurantSnapshot,
     isFallback: true,
@@ -294,16 +491,18 @@ const localValidateCart = async ({ restaurantId, items, couponCode }) => {
  * Validate Cart via Catalog Microservice with Local DB Fallback
  * Single Source of Truth for Checkout Pricing and Stock.
  */
-const validateCart = async ({ restaurantId, items, couponCode }) => {
-  // Normalize items payload for Catalog Service
-  const normalizedItems = (items || []).map((item) => ({
-    itemId: item.itemId || item.menuItemId || item._id,
-    quantity: Number(item.quantity) || 1,
-    variantName: item.variantName || item.variant?.name || (typeof item.variant === "string" ? item.variant : undefined),
-    variantId: item.variantId || item.variant?._id || item.variant?.id,
-    addonNames: item.addonNames || (Array.isArray(item.addons) ? item.addons.map((a) => (typeof a === "string" ? a : a.name)).filter(Boolean) : []),
-    specialInstructions: item.specialInstructions || "",
-  }));
+const validateCart = async ({ restaurantId, items, couponCode, userId = null, couponOptOut = false }) => {
+  // Normalize items payload for Catalog Service (strip client-tagged freebies; authoritative freebie injected by engine)
+  const normalizedItems = (items || [])
+    .filter((item) => item && item.isFreebie !== true)
+    .map((item) => ({
+      itemId: item.itemId || item.menuItemId || item._id,
+      quantity: item.quantity,
+      variantName: item.variantName || item.variant?.name || (typeof item.variant === "string" ? item.variant : undefined),
+      variantId: item.variantId || item.variant?._id || item.variant?.id,
+      addonNames: item.addonNames || (Array.isArray(item.addons) ? item.addons.map((a) => (typeof a === "string" ? a : a.name)).filter(Boolean) : []),
+      specialInstructions: item.specialInstructions || "",
+    }));
 
   const targetUrl = `${CATALOG_SERVICE_URL.replace(/\/+$/, "")}/internal/v1/cart/validate`;
 
@@ -314,6 +513,8 @@ const validateCart = async ({ restaurantId, items, couponCode }) => {
         restaurantId,
         items: normalizedItems,
         couponCode,
+        userId,
+        couponOptOut,
       },
       {
         "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
@@ -335,10 +536,10 @@ const validateCart = async ({ restaurantId, items, couponCode }) => {
     }
 
     console.warn(`⚠️ [CatalogClient] Catalog service returned status ${status}. Triggering local fallback.`);
-    return await localValidateCart({ restaurantId, items: normalizedItems, couponCode });
+    return await localValidateCart({ restaurantId, items: normalizedItems, couponCode, userId, couponOptOut });
   } catch (err) {
     console.warn(`⚠️ [CatalogClient] Failed to reach Catalog Service at ${targetUrl}: ${err.message}. Triggering local fallback.`);
-    return await localValidateCart({ restaurantId, items: normalizedItems, couponCode });
+    return await localValidateCart({ restaurantId, items: normalizedItems, couponCode, userId, couponOptOut });
   }
 };
 

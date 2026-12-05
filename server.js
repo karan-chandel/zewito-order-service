@@ -5,7 +5,7 @@ const mongoose = require("mongoose");
 const { createServer } = require("http");
 require("dotenv").config();
 const app = require("./app");
-const { PORT, ORDER_DB_URI, MDB_URI, API_VERSION } = require("./config/config");
+const { PORT, ORDER_DB_URI, MDB_URI, API_VERSION } = require("./src/config/config");
 
 const dbConnectionString =
   process.env.ORDER_DB_URI ||
@@ -25,7 +25,7 @@ async function main() {
     const server = createServer(app);
 
     // Initialize Socket.io
-    const initializeSocket = require('./middlewares/socket');
+    const initializeSocket = require('./src/middlewares/socket');
     const io = initializeSocket(server);
 
     // Enable Admin UI in development

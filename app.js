@@ -1,11 +1,11 @@
 const express = require("express");
 const cookieParser = require("cookie-parser");
 const logger = require("morgan");
-const corsMiddleware = require("./middlewares/cors");
-const errorHandler = require("./middlewares/errorHandler");
+const corsMiddleware = require("./src/middlewares/cors");
+const errorHandler = require("./src/middlewares/errorHandler");
 
 
-const { API_VERSION, ADMIN_SERVICE_URL } = require("./config/config");
+const { API_VERSION, ADMIN_SERVICE_URL } = require("./src/config/config");
 const path = require("path");
 const fs = require("fs");
 
@@ -41,7 +41,7 @@ if (!fs.existsSync(adminDir)) {
 if (process.env.NODE_ENV === 'development') {
   console.log('✅ Memory status logging initialized from app.js');
 
-  setInterval(() => {
+  const memTimer = setInterval(() => {
     const used = process.memoryUsage();
     console.log(`Memory Usage (in MB):`);
     console.log(`  RSS         : ${(used.rss / 1024 / 1024).toFixed(2)} MB`);
@@ -54,9 +54,10 @@ if (process.env.NODE_ENV === 'development') {
       `  ArrayBuffer : ${(used.arrayBuffers / 1024 / 1024).toFixed(2)} MB`,
     );
   }, 600000);
+  if (typeof memTimer.unref === "function") memTimer.unref();
 }
 
-const { securityHeaders, mongoSanitize, globalApiLimiter } = require("./middlewares/security");
+const { securityHeaders, mongoSanitize, globalApiLimiter } = require("./src/middlewares/security");
 
 // Middlewares
 app.use(securityHeaders);
@@ -127,34 +128,34 @@ app.use((req, res, next) => {
 
 // ==================== CORE ORDER & DISPATCH DOMAIN ====================
 // Order lifecycle (customer, restaurant, rider dispatch)
-app.use(`/api/${API_VERSION}/orders`, require('./routes/customer/orders'));
-app.use(`/api/${API_VERSION}/orders`, require('./routes/restaurant/orders'));
-app.use(`/api/${API_VERSION}/restaurant/orders`, require('./routes/restaurant/orders'));
-app.use(`/api/${API_VERSION}/orders`, require('./routes/rider/orders'));
-app.use(`/api/${API_VERSION}/orders`, require('./routes/rider/location'));
+app.use(`/api/${API_VERSION}/orders`, require('./src/routes/customer/orders'));
+app.use(`/api/${API_VERSION}/orders`, require('./src/routes/restaurant/orders'));
+app.use(`/api/${API_VERSION}/restaurant/orders`, require('./src/routes/restaurant/orders'));
+app.use(`/api/${API_VERSION}/orders`, require('./src/routes/rider/orders'));
+app.use(`/api/${API_VERSION}/orders`, require('./src/routes/rider/location'));
 
 // Rider operations (dispatch status, vehicle, deliveries)
-app.use(`/api/${API_VERSION}/rider`, require('./routes/rider'));
+app.use(`/api/${API_VERSION}/rider`, require('./src/routes/rider'));
 
 // Inter-service synchronization routes (X-Internal-Secret protected)
-app.use(`/api/${API_VERSION}/internal`, require('./routes/internal'));
+app.use(`/api/${API_VERSION}/internal`, require('./src/routes/internal'));
 
 // Order notifications & alerts
-app.use(`/api/${API_VERSION}/notifications`, require('./routes/customer/notifications'));
+app.use(`/api/${API_VERSION}/notifications`, require('./src/routes/customer/notifications'));
 
 // ==================== STANDALONE AUTH COMPATIBILITY LAYER ====================
 // Note: When calling through API Gateway, /api/v1/auth is routed directly to zewito-auth-service (Port 5052).
-app.use(`/api/${API_VERSION}/auth`, require('./routes/customer/auth'));
-app.use(`/api/${API_VERSION}/customer`, require('./routes/customer/auth'));
-app.use(`/api/customer`, require('./routes/customer/auth'));
-app.use(`/api/${API_VERSION}/user`, require('./routes/customer/auth'));
-app.use(`/api/user`, require('./routes/customer/auth'));
-app.use(`/api/${API_VERSION}/auth`, require('./routes/rider/auth'));
-app.use(`/api/${API_VERSION}/auth`, require('./routes/restaurant/auth'));
-app.use(`/api/${API_VERSION}/auth/restaurant`, require('./routes/restaurant/auth'));
-app.use(`/api/${API_VERSION}/auth/rider`, require('./routes/rider/auth'));
-app.use(`/api/${API_VERSION}/register`, require('./routes/rider/auth'));
-app.use(`/api/${API_VERSION}/register`, require('./routes/restaurant/auth'));
+app.use(`/api/${API_VERSION}/auth`, require('./src/routes/customer/auth'));
+app.use(`/api/${API_VERSION}/customer`, require('./src/routes/customer/auth'));
+app.use(`/api/customer`, require('./src/routes/customer/auth'));
+app.use(`/api/${API_VERSION}/user`, require('./src/routes/customer/auth'));
+app.use(`/api/user`, require('./src/routes/customer/auth'));
+app.use(`/api/${API_VERSION}/auth`, require('./src/routes/rider/auth'));
+app.use(`/api/${API_VERSION}/auth`, require('./src/routes/restaurant/auth'));
+app.use(`/api/${API_VERSION}/auth/restaurant`, require('./src/routes/restaurant/auth'));
+app.use(`/api/${API_VERSION}/auth/rider`, require('./src/routes/rider/auth'));
+app.use(`/api/${API_VERSION}/register`, require('./src/routes/rider/auth'));
+app.use(`/api/${API_VERSION}/register`, require('./src/routes/restaurant/auth'));
 
 // ==================== DECOUPLED SERVICES (ADMIN / CATALOG / LOGISTICS) ====================
 // 🛡️ Admin & Support domain (/admin, /super-admin, /tickets, /contact-us) -> zewito-admin-service (Port 5053)

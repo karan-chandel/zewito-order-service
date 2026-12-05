@@ -16,11 +16,26 @@ const RestaurantUser = require("../models/RestaurantUser");
 const Admin = require("../models/Admin");
 const Coupon = require("../models/Coupon");
 const Rider = require("../models/Rider");
+const IdempotencyKey = require("../models/IdempotencyKey");
 const catalogClient = require("../utils/catalogClient");
+const {
+  getCustomerRestaurantOrderCount,
+  getCustomerCouponUsageCounts,
+} = require("../services/orderAnalyticsService");
 const { createNotification, createRestaurantNotifications } = require('../utils/notificationHelper');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
 const { ensureOrderPickupOtp, stripPickupOtp } = require('../utils/pickupOtp');
 const { AUTH_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require('../config/config');
+const {
+  calculateDeliveryProgress,
+  parseDeliveryMinutes,
+  enrichOrderTiming,
+  buildRoute,
+  buildOrderItems,
+  calculateOrderTotals,
+  claimCouponAndBuildOfferSnapshot,
+  releaseClaimedCoupon,
+} = require('../services/orderPricingService');
 
 // Helper to emit socket events safely
 function emitSocket(io, rooms = [], event, data) {
@@ -32,101 +47,6 @@ function emitSocket(io, rooms = [], event, data) {
   } catch (err) {
     console.warn(`Socket emit error [${event}]:`, err.message);
   }
-}
-
-// Helper function to calculate delivery progress
-function calculateDeliveryProgress(status) {
-  const progressMap = {
-    'pending': 10,
-    'confirmed': 20,
-    'preparing': 40,
-    'ready_for_pickup': 60,
-    'assigned_to_rider': 70,
-    'picked_up': 80,
-    'out_for_delivery': 90,
-    'arrived_at_location': 95,
-    'delivered': 100,
-    'cancelled': 0
-  };
-  return progressMap[status] || 0;
-}
-
-// Parse restaurant prep/delivery minutes from numbers or strings like "30-45 mins"
-function parseDeliveryMinutes(rawValue, fallback = 30) {
-  if (rawValue === undefined || rawValue === null || rawValue === "") {
-    return fallback;
-  }
-  const numeric = typeof rawValue === "number" ? rawValue : parseInt(String(rawValue), 10);
-  if (!Number.isFinite(numeric) || numeric <= 0) {
-    return fallback;
-  }
-  return Math.min(300, Math.round(numeric));
-}
-
-// Ensure consistent countdown timer fields across all order GET/mutation responses
-function enrichOrderTiming(orderObj) {
-  if (!orderObj) return orderObj;
-  orderObj.estimatedDeliveryMinutes = parseDeliveryMinutes(orderObj.estimatedDeliveryMinutes, 30);
-  orderObj.orderConfirmedAt = orderObj.orderConfirmedAt || null;
-  return orderObj;
-}
-
-// Enhanced helper function to build route with proper coordinates
-function buildRoute(orderObj) {
-  if (!orderObj.restaurantId || !orderObj.deliveryAddress) {
-    return null;
-  }
-
-  let restLat, restLng, restAddress;
-
-  if (orderObj.restaurantId.address?.geolocation) {
-    restLat = orderObj.restaurantId.address.geolocation.latitude;
-    restLng = orderObj.restaurantId.address.geolocation.longitude;
-  } else if (orderObj.restaurantId.coordinates) {
-    restLat = orderObj.restaurantId.coordinates.lat;
-    restLng = orderObj.restaurantId.coordinates.lng;
-  } else if (orderObj.restaurantId.address?.coordinates) {
-    restLat = orderObj.restaurantId.address.coordinates.lat;
-    restLng = orderObj.restaurantId.address.coordinates.lng;
-  }
-
-  restAddress = orderObj.restaurantId.address?.addressLine1 ||
-    `${orderObj.restaurantId.name}, ${orderObj.restaurantId.address?.city || ''}`;
-
-  let custLat, custLng, custAddress;
-
-  if (orderObj.deliveryAddress?.coordinates) {
-    custLat = orderObj.deliveryAddress.coordinates.lat ?? orderObj.deliveryAddress.coordinates.latitude;
-    custLng = orderObj.deliveryAddress.coordinates.lng ?? orderObj.deliveryAddress.coordinates.longitude;
-  }
-  if (custLat === undefined && orderObj.deliveryAddress?.latitude !== undefined) {
-    custLat = orderObj.deliveryAddress.latitude;
-    custLng = orderObj.deliveryAddress.longitude;
-  }
-  if (custLat === undefined && orderObj.customerId?.addresses && orderObj.customerId.addresses.length > 0) {
-    const primaryAddress = orderObj.customerId.addresses.find((a) => a.isDefault) || orderObj.customerId.addresses[0];
-    custLat = primaryAddress.latitude;
-    custLng = primaryAddress.longitude;
-  }
-
-  const addrLine = orderObj.deliveryAddress?.addressLine1 || '';
-  const cityStr = orderObj.deliveryAddress?.city || '';
-  custAddress = `${addrLine}${addrLine && cityStr ? ', ' : ''}${cityStr}` || 'Customer Location';
-
-  return {
-    restaurantLocation: {
-      lat: restLat,
-      lng: restLng,
-      address: restAddress
-    },
-    customerLocation: {
-      lat: custLat,
-      lng: custLng,
-      address: custAddress
-    },
-    polyline: orderObj.route?.polyline || '',
-    distance: orderObj.deliveryInfo?.distance || null
-  };
 }
 
 // ✅ Create Order (Decoupled via Catalog Microservice - TSK-104)
@@ -213,15 +133,20 @@ exports.createOrder = async (req, res, next) => {
       }
     }
 
+    const sameRestaurantCart =
+      cart && cart.restaurantId && String(cart.restaurantId) === String(restaurantId)
+        ? cart
+        : null;
+
     if (!items || items.length === 0) {
-      if (!cart || !cart.items || cart.items.length === 0) {
+      if (!sameRestaurantCart || !sameRestaurantCart.items || sameRestaurantCart.items.length === 0) {
         return res.status(400).json({
           success: false,
-          error: "Cart is empty. Please add items to cart or provide items array.",
+          error: "Cart is empty for this restaurant. Please add items to cart or provide items array.",
         });
       }
 
-      items = cart.items.map((item) => ({
+      items = sameRestaurantCart.items.map((item) => ({
         menuItemId: item.menuItemId?._id || item.menuItemId || item.itemId || item._id,
         quantity: item.quantity,
         price: item.price,
@@ -235,12 +160,24 @@ exports.createOrder = async (req, res, next) => {
       return res.status(400).json({ success: false, error: "Items array cannot be empty" });
     }
 
+    if (req.body.couponCode !== undefined && req.body.couponCode !== null && typeof req.body.couponCode !== "string") {
+      return res.status(400).json({ success: false, error: "couponCode must be a string" });
+    }
+
     // ── 1. Authoritative Validation via Catalog Microservice ───────────────────
-    const couponCode = req.body.couponCode || cart?.coupon?.code;
+    const isManualCartCoupon = Boolean(
+      sameRestaurantCart?.coupon?.code && sameRestaurantCart?.coupon?.isAutoApplied === false
+    );
+    const couponCode =
+      (typeof req.body.couponCode === "string" && req.body.couponCode.trim()
+        ? req.body.couponCode.trim()
+        : null) || (isManualCartCoupon ? sameRestaurantCart.coupon.code : null);
     const validationResult = await catalogClient.validateCart({
       restaurantId,
       items,
       couponCode,
+      userId: req.user._id,
+      couponOptOut: Boolean(sameRestaurantCart?.couponOptOut && !req.body.couponCode),
     });
 
     if (!validationResult || !validationResult.isValid) {
@@ -256,152 +193,210 @@ exports.createOrder = async (req, res, next) => {
       subtotal,
       discountApplied,
       verifiedItems,
+      freebieItem,
       couponSnapshot,
       restaurantSnapshot,
     } = validationResult;
 
-    // ── 2. Build Order Items from Immutable Snapshot ────────────────────────
-    const orderItems = verifiedItems.map((v) => ({
-      menuItemId: v.itemId,
-      name: v.nameSnapshot,
-      price: v.finalUnitTotal,
-      quantity: v.quantity,
-      variant: v.variantSnapshot,
-      addons: v.modifierSnapshots,
-      specialInstructions: v.specialInstructions || "",
-      isVeg: v.isVeg,
-      itemTotal: v.itemLineTotal,
-    }));
+    // ── 2. Build Order Items & Totals via OrderPricingService ────────────────
+    const orderItems = buildOrderItems(verifiedItems, freebieItem);
+    const { deliveryFee, discount, tax, finalAmount } = calculateOrderTotals({
+      subtotal,
+      discountApplied,
+      restaurantSnapshot,
+    });
 
-    // ── 3. Calculate Totals ──────────────────────────────────────────────────
-    const roundCurrency = (v) => Math.round((Number(v) || 0) * 100) / 100;
-    const deliveryFee = roundCurrency(restaurantSnapshot.deliveryFee || 0);
-    const discount = roundCurrency(Math.min(subtotal, Math.max(0, discountApplied || 0)));
-    const taxableAmount = roundCurrency(Math.max(0, subtotal - discount));
-    const taxRate =
-      restaurantSnapshot.taxRate !== undefined && restaurantSnapshot.taxRate !== null
-        ? Number(restaurantSnapshot.taxRate)
-        : 5;
-    const tax = roundCurrency((taxableAmount * taxRate) / 100);
-    const finalAmount = roundCurrency(Math.max(0, taxableAmount + deliveryFee + tax));
+    // ── 3. Atomic Offer-Guard Lock + Coupon Claim + Immutable Order Persistence ─
+    const needsPerUserOfferLock = Boolean(
+      couponSnapshot?.couponId &&
+        (couponSnapshot.targetAudience === "NEW_USERS" || Number(couponSnapshot.perUserLimit || 0) > 0)
+    );
+    const offerGuardKey = `offer_guard_${req.user._id}_${restaurantId}`;
+    let acquiredOfferGuard = false;
 
-    // ── 4. Apply Coupon Snapshot ─────────────────────────────────────────────
-    let appliedCoupon = null;
-    if (couponSnapshot && discountApplied > 0) {
-      appliedCoupon = {
-        code: couponSnapshot.code,
-        discountAmount: discountApplied,
-      };
-
-      // Increment coupon usage in background
-      if (couponSnapshot.couponId) {
-        Coupon.findByIdAndUpdate(couponSnapshot.couponId, { $inc: { usedCount: 1 } }).catch((err) =>
-          console.warn("Coupon usage increment notice:", err.message)
-        );
+    if (needsPerUserOfferLock) {
+      try {
+        await IdempotencyKey.create({
+          key: offerGuardKey,
+          userId: req.user._id,
+          endpoint: "offer_guard",
+          status: "processing",
+          expiresAt: new Date(Date.now() + 10000),
+        });
+        acquiredOfferGuard = true;
+      } catch (lockErr) {
+        if (lockErr.code === 11000) {
+          return res.status(409).json({
+            success: false,
+            error: "A checkout with this limited offer is already in progress. Please wait.",
+            reason: "CONCURRENT_OFFER_CHECKOUT",
+          });
+        }
+        throw lockErr;
       }
     }
 
-    // ── 5. Delivery Route & Estimated Time ───────────────────────────────────
-    const restAddress = restaurantSnapshot.address || {};
-    const deliveryTime = parseDeliveryMinutes(
-      restaurantSnapshot.avgPrepTime ?? restaurantSnapshot.deliveryTime,
-      30
-    );
-    const estimatedDelivery = new Date(Date.now() + deliveryTime * 60000);
+    let order;
+    let appliedCoupon = null;
+    let appliedOfferId = null;
+    let offerSnapshot = null;
+    let claimedCouponId = null;
 
-    // 🛡️ Robust coordinate resolution for client payload (supports lat/lng, latitude/longitude, or top-level)
-    const rawCustLat =
-      deliveryAddress.coordinates?.lat ??
-      deliveryAddress.coordinates?.latitude ??
-      deliveryAddress.latitude;
-    const rawCustLng =
-      deliveryAddress.coordinates?.lng ??
-      deliveryAddress.coordinates?.longitude ??
-      deliveryAddress.longitude;
+    try {
+      if (needsPerUserOfferLock) {
+        if (couponSnapshot.targetAudience === "NEW_USERS") {
+          const existingOrders = await getCustomerRestaurantOrderCount(req.user._id, restaurantId);
+          if (existingOrders > 0) {
+            return res.status(400).json({
+              success: false,
+              error: "This offer is valid for first-time restaurant orders only",
+              reason: "NEW_USERS_ONLY",
+            });
+          }
+        }
+        if (Number(couponSnapshot.perUserLimit || 0) > 0) {
+          const usageByCoupon = await getCustomerCouponUsageCounts(req.user._id, [couponSnapshot.couponId]);
+          if ((usageByCoupon[String(couponSnapshot.couponId)] || 0) >= Number(couponSnapshot.perUserLimit)) {
+            return res.status(400).json({
+              success: false,
+              error: "You have already reached the usage limit for this coupon",
+              reason: "USER_LIMIT_EXCEEDED",
+            });
+          }
+        }
+      }
 
-    const parsedCustLat =
-      rawCustLat !== undefined && rawCustLat !== null && !isNaN(Number(rawCustLat))
-        ? Number(rawCustLat)
-        : 0;
-    const parsedCustLng =
-      rawCustLng !== undefined && rawCustLng !== null && !isNaN(Number(rawCustLng))
-        ? Number(rawCustLng)
-        : 0;
+      const claimResult = await claimCouponAndBuildOfferSnapshot({ couponSnapshot, discount });
+      if (!claimResult.ok) {
+        return res.status(claimResult.status).json({
+          success: false,
+          error: claimResult.error,
+          reason: claimResult.reason,
+        });
+      }
+      appliedCoupon = claimResult.appliedCoupon;
+      appliedOfferId = claimResult.appliedOfferId;
+      offerSnapshot = claimResult.offerSnapshot;
+      claimedCouponId = claimResult.claimedCouponId;
 
-    const normalizedDeliveryAddress = {
-      ...deliveryAddress,
-      coordinates: {
-        lat: parsedCustLat,
-        lng: parsedCustLng,
-      },
-    };
+      // ── 5. Delivery Route & Estimated Time ───────────────────────────────────
+      const restAddress = restaurantSnapshot.address || {};
+      const deliveryTime = parseDeliveryMinutes(
+        restaurantSnapshot.avgPrepTime ?? restaurantSnapshot.deliveryTime,
+        30
+      );
+      const estimatedDelivery = new Date(Date.now() + deliveryTime * 60000);
 
-    const route = {
-      restaurantLocation: {
-        lat: restAddress.geolocation?.latitude || restAddress.coordinates?.lat || 0,
-        lng: restAddress.geolocation?.longitude || restAddress.coordinates?.lng || 0,
-        address: restAddress.addressLine1 || `${restaurantSnapshot.nameSnapshot || ""}, ${restAddress.city || ""}`,
-      },
-      customerLocation: {
-        lat: parsedCustLat,
-        lng: parsedCustLng,
-        address: `${deliveryAddress.addressLine1}, ${deliveryAddress.city || ""}`,
-      },
-      polyline: "",
-    };
+      // 🛡️ Robust coordinate resolution for client payload (supports lat/lng, latitude/longitude, or top-level)
+      const rawCustLat =
+        deliveryAddress.coordinates?.lat ??
+        deliveryAddress.coordinates?.latitude ??
+        deliveryAddress.latitude;
+      const rawCustLng =
+        deliveryAddress.coordinates?.lng ??
+        deliveryAddress.coordinates?.longitude ??
+        deliveryAddress.longitude;
 
-    // ── 6. Create Order in DB ────────────────────────────────────────────────
-    const idempotencyKey =
-      req.headers["x-idempotency-key"] ||
-      req.headers["idempotency-key"] ||
-      req.body?.idempotencyKey ||
-      undefined;
+      const parsedCustLat =
+        rawCustLat !== undefined && rawCustLat !== null && !isNaN(Number(rawCustLat))
+          ? Number(rawCustLat)
+          : 0;
+      const parsedCustLng =
+        rawCustLng !== undefined && rawCustLng !== null && !isNaN(Number(rawCustLng))
+          ? Number(rawCustLng)
+          : 0;
 
-    // 🛡️ Resolve Customer Real Name & Auto-Heal food-delivery.customers
-    const resolvedCustName =
-      (req.body.customerName && !req.body.customerName.startsWith("User_") ? req.body.customerName.trim() : null) ||
-      (deliveryAddress.receiverName && !deliveryAddress.receiverName.startsWith("User_") ? deliveryAddress.receiverName.trim() : null) ||
-      (deliveryAddress.name && !deliveryAddress.name.startsWith("User_") ? deliveryAddress.name.trim() : null) ||
-      (req.user.name && !req.user.name.startsWith("User_") ? req.user.name.trim() : null);
+      const normalizedDeliveryAddress = {
+        ...deliveryAddress,
+        coordinates: {
+          lat: parsedCustLat,
+          lng: parsedCustLng,
+        },
+      };
 
-    if (resolvedCustName) {
-      Customer.findByIdAndUpdate(req.user._id, {
-        $set: { name: resolvedCustName },
-      }).catch(() => {});
+      const route = {
+        restaurantLocation: {
+          lat: restAddress.geolocation?.latitude || restAddress.coordinates?.lat || 0,
+          lng: restAddress.geolocation?.longitude || restAddress.coordinates?.lng || 0,
+          address: restAddress.addressLine1 || `${restaurantSnapshot.nameSnapshot || ""}, ${restAddress.city || ""}`,
+        },
+        customerLocation: {
+          lat: parsedCustLat,
+          lng: parsedCustLng,
+          address: `${deliveryAddress.addressLine1}, ${deliveryAddress.city || ""}`,
+        },
+        polyline: "",
+      };
+
+      // ── 6. Create Order in DB ────────────────────────────────────────────────
+      const idempotencyKey =
+        req.headers["x-idempotency-key"] ||
+        req.headers["idempotency-key"] ||
+        req.body?.idempotencyKey ||
+        undefined;
+
+      // 🛡️ Resolve Customer Real Name & Auto-Heal food-delivery.customers
+      const resolvedCustName =
+        (req.body.customerName && !req.body.customerName.startsWith("User_") ? req.body.customerName.trim() : null) ||
+        (deliveryAddress.receiverName && !deliveryAddress.receiverName.startsWith("User_") ? deliveryAddress.receiverName.trim() : null) ||
+        (deliveryAddress.name && !deliveryAddress.name.startsWith("User_") ? deliveryAddress.name.trim() : null) ||
+        (req.user.name && !req.user.name.startsWith("User_") ? req.user.name.trim() : null);
+
+      if (resolvedCustName) {
+        Customer.findByIdAndUpdate(req.user._id, {
+          $set: { name: resolvedCustName },
+        }).catch(() => {});
+      }
+
+      // 🛡️ Block Payment Spoofing: Client-sent 'paid' is strictly rejected for online orders without verified gateway transaction
+      let resolvedPaymentStatus = "pending";
+      if (paymentMethod === "cod" || paymentMethod === "cash_on_delivery") {
+        resolvedPaymentStatus = "pending";
+      } else {
+        // Online payment remains pending until webhook / gateway capture
+        resolvedPaymentStatus = (transactionId || paymentId) ? "pending" : "pending";
+      }
+
+      try {
+        order = await Order.create({
+          customerId: req.user._id,
+          restaurantId,
+          items: orderItems,
+          subtotal,
+          deliveryFee,
+          tax,
+          finalAmount,
+          coupon: appliedCoupon,
+          appliedOfferId,
+          offerSnapshot,
+          idempotencyKey,
+          deliveryAddress: normalizedDeliveryAddress,
+          route,
+          paymentMethod,
+          paymentStatus: resolvedPaymentStatus,
+          transactionId: transactionId || paymentId || undefined,
+          paymentDetails: paymentDetails || undefined,
+          specialInstructions,
+          status: "pending",
+          estimatedDelivery,
+          estimatedDeliveryMinutes: deliveryTime,
+          orderConfirmedAt: null,
+          statusHistory: [{ status: "pending", timestamp: new Date(), updatedBy: req.user._id }],
+        });
+      } catch (createErr) {
+        await releaseClaimedCoupon(claimedCouponId);
+        throw createErr;
+      }
+
+      // Attach computed vars to outer scope cleanly
+      req._resolvedOrderPayload = { normalizedDeliveryAddress, deliveryTime, estimatedDelivery, resolvedCustName };
+    } finally {
+      if (acquiredOfferGuard) {
+        await IdempotencyKey.deleteOne({ key: offerGuardKey, userId: req.user._id }).catch(() => {});
+      }
     }
 
-    // 🛡️ Block Payment Spoofing: Client-sent 'paid' is strictly rejected for online orders without verified gateway transaction
-    let resolvedPaymentStatus = "pending";
-    if (paymentMethod === "cod" || paymentMethod === "cash_on_delivery") {
-      resolvedPaymentStatus = "pending";
-    } else {
-      // Online payment remains pending until webhook / gateway capture
-      resolvedPaymentStatus = (transactionId || paymentId) ? "pending" : "pending";
-    }
-
-    const order = await Order.create({
-      customerId: req.user._id,
-      restaurantId,
-      items: orderItems,
-      subtotal,
-      deliveryFee,
-      tax,
-      finalAmount,
-      coupon: appliedCoupon,
-      idempotencyKey,
-      deliveryAddress: normalizedDeliveryAddress,
-      route,
-      paymentMethod,
-      paymentStatus: resolvedPaymentStatus,
-      transactionId: transactionId || paymentId || undefined,
-      paymentDetails: paymentDetails || undefined,
-      specialInstructions,
-      status: "pending",
-      estimatedDelivery,
-      estimatedDeliveryMinutes: deliveryTime,
-      orderConfirmedAt: null,
-      statusHistory: [{ status: "pending", timestamp: new Date(), updatedBy: req.user._id }],
-    });
+    const { normalizedDeliveryAddress, deliveryTime, estimatedDelivery, resolvedCustName } = req._resolvedOrderPayload;
 
     // ── 7. Update Customer Schema with Order Reference & Spending Metrics ────
     await Customer.findByIdAndUpdate(req.user._id, {
@@ -413,15 +408,27 @@ exports.createOrder = async (req, res, next) => {
       },
     }).catch((err) => console.warn("Customer schema order update warning:", err.message));
 
-    // ── 8. Clear User Cart (Local Core Platform + Distributed Catalog Service) ──
-    await Cart.findOneAndUpdate(
-      { userId: req.user._id },
-      { items: [], totalAmount: 0, finalAmount: 0, restaurantId: null, coupon: null }
-    );
-    if (catalogClient.clearUserCart) {
-      catalogClient.clearUserCart(req.user._id).catch((err) =>
-        console.warn("[OrderController] Distributed Catalog clearCart notice:", err.message)
+    // ── 8. Clear User Cart (only if cart belongs to this ordered restaurant) ──
+    if (!cart?.restaurantId || String(cart.restaurantId) === String(restaurantId)) {
+      await Cart.findOneAndUpdate(
+        { userId: req.user._id },
+        {
+          items: [],
+          totalAmount: 0,
+          eligibleSubtotal: 0,
+          finalAmount: 0,
+          restaurantId: null,
+          coupon: null,
+          freebieItem: null,
+          couponOptOut: false,
+          offerEvaluation: { appliedOffer: null, nudge: null, upsellNudge: null },
+        }
       );
+      if (catalogClient.clearUserCart) {
+        catalogClient.clearUserCart(req.user._id).catch((err) =>
+          console.warn("[OrderController] Distributed Catalog clearCart notice:", err.message)
+        );
+      }
     }
 
     const populatedOrder = await Order.findById(order._id)
@@ -529,7 +536,9 @@ exports.createOrder = async (req, res, next) => {
         subtotal,
         deliveryFee,
         tax,
-        couponDiscount: discountApplied || 0,
+        couponDiscount: discount || 0,
+        freebieItem: freebieItem || null,
+        offerSnapshot: offerSnapshot || null,
         finalAmount,
         estimatedDelivery,
         estimatedDeliveryMinutes: orderData.estimatedDeliveryMinutes,
@@ -962,6 +971,11 @@ exports.updateOrderStatus = async (req, res, next) => {
 
     await order.save();
 
+    // Release claimed coupon/offer usage count when transitioning into cancelled
+    if (statusChanged && status === 'cancelled') {
+      releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
+    }
+
     // 🛵 Sync rider status when order reaches terminal state (delivered or cancelled)
     if (order.riderId && (status === 'delivered' || status === 'cancelled')) {
       const riderMongoId = (order.riderId?._id || order.riderId);
@@ -1148,6 +1162,9 @@ exports.cancelOrder = async (req, res, next) => {
 
     await order.save();
 
+    // Release claimed coupon/offer usage count on cancellation
+    releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
+
     // 🛵 Release assigned rider if order is cancelled
     if (order.riderId) {
       const riderMongoId = (order.riderId?._id || order.riderId);
@@ -1156,6 +1173,7 @@ exports.cancelOrder = async (req, res, next) => {
         $inc: { cancelledDeliveries: 1 }
       }).catch(err => console.error("Error releasing rider on order cancellation:", err));
     }
+    const io = req.app?.get("io") || req.io;
     if (io) {
       const cancelPayload = {
         orderId: order.orderId,

@@ -8,6 +8,11 @@ const Order = require("../../models/Order");
 const User = require("../../models/User");
 const RestaurantUser = require("../../models/RestaurantUser");
 const Restaurant = require("../../models/Restaurant");
+const {
+  getCustomerRestaurantOrderCount,
+  getCustomerCouponUsageCounts,
+  getRestaurantOfferAnalytics,
+} = require("../../services/orderAnalyticsService");
 
 function safeEqual(a, b) {
   if (!a || !b || typeof a !== "string" || typeof b !== "string") return false;
@@ -510,6 +515,61 @@ router.post("/sync-customer", async (req, res, next) => {
 
     console.log(`✅ [Internal Sync] Customer profile synchronized: ${customer?.name || phone} (${customer?._id})`);
     res.status(200).json({ success: true, message: "Customer profile synced successfully in Core Platform", customer });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/internal/customers/:customerId/restaurants/:restaurantId/order-count
+ * Used by zewito-catalog-service to evaluate NEW_USERS coupon eligibility.
+ */
+router.get("/customers/:customerId/restaurants/:restaurantId/order-count", async (req, res, next) => {
+  try {
+    const { customerId, restaurantId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(customerId) || !mongoose.Types.ObjectId.isValid(restaurantId)) {
+      return res.status(400).json({ success: false, error: "Invalid customerId or restaurantId" });
+    }
+
+    const count = await getCustomerRestaurantOrderCount(customerId, restaurantId);
+    res.json({ success: true, count });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/v1/internal/customers/:customerId/coupon-usage
+ * Used by zewito-catalog-service to enforce perUserLimit on coupons.
+ */
+router.post("/customers/:customerId/coupon-usage", async (req, res, next) => {
+  try {
+    const { customerId } = req.params;
+    const { couponIds = [] } = req.body || {};
+    if (!mongoose.Types.ObjectId.isValid(customerId)) {
+      return res.status(400).json({ success: false, error: "Invalid customerId" });
+    }
+
+    const usageByCoupon = await getCustomerCouponUsageCounts(customerId, couponIds);
+    res.json({ success: true, usageByCoupon });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/internal/restaurants/:restaurantId/offer-analytics?period=daily|weekly|monthly
+ * Authoritative delivered-order offer analytics served from FoodBE.
+ */
+router.get("/restaurants/:restaurantId/offer-analytics", async (req, res, next) => {
+  try {
+    const { restaurantId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(restaurantId)) {
+      return res.status(400).json({ success: false, error: "Invalid restaurantId" });
+    }
+
+    const metrics = await getRestaurantOfferAnalytics(restaurantId, req.query.period);
+    res.json({ success: true, metrics });
   } catch (err) {
     next(err);
   }

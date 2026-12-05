@@ -45,12 +45,42 @@ const cartSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  eligibleSubtotal: {
+    type: Number,
+    default: 0
+  },
   coupon: {
     code: { type: String },
     discount: { type: Number },
     type: { type: String },
+    offerType: { type: String },
+    title: { type: String },
     discountAmount: { type: Number },
-    couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon' } // ✅ ADD THIS
+    maxDiscount: { type: Number },
+    freebieValue: { type: Number, default: 0 },
+    restaurantSharePercent: { type: Number, default: 100 },
+    platformSharePercent: { type: Number, default: 0 },
+    isAutoApplied: { type: Boolean, default: true },
+    couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon' }
+  },
+  freebieItem: {
+    couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon' },
+    menuItemId: { type: mongoose.Schema.Types.ObjectId, ref: 'MenuItem' },
+    name: { type: String },
+    quantity: { type: Number, default: 1 },
+    price: { type: Number, default: 0 },
+    originalPrice: { type: Number, default: 0 },
+    isVeg: { type: Boolean, default: true },
+    isFreebie: { type: Boolean, default: true }
+  },
+  couponOptOut: {
+    type: Boolean,
+    default: false
+  },
+  offerEvaluation: {
+    appliedOffer: { type: mongoose.Schema.Types.Mixed, default: null },
+    nudge: { type: mongoose.Schema.Types.Mixed, default: null },
+    upsellNudge: { type: mongoose.Schema.Types.Mixed, default: null }
   },
   tax: {
     type: Number,
@@ -67,6 +97,7 @@ const cartSchema = new mongoose.Schema({
 // ✅ ENHANCED calculateTotal with variant and addons support
 cartSchema.methods.calculateTotal = async function () {
   let total = 0;
+  let eligibleTotal = 0;
 
   for (let item of this.items) {
     const menuItem = await mongoose.model('MenuItem').findById(item.menuItemId);
@@ -118,28 +149,38 @@ cartSchema.methods.calculateTotal = async function () {
       item.price = price;
     }
 
-    total += item.price * item.quantity;
+    const lineTotal = item.price * item.quantity;
+    total += lineTotal;
+    if (!menuItem || !menuItem.isMRP) {
+      eligibleTotal += lineTotal;
+    }
   }
 
   const roundCurrency = (value) => Math.round((Number(value) || 0) * 100) / 100;
   this.totalAmount = roundCurrency(total);
+  this.eligibleSubtotal = roundCurrency(eligibleTotal);
 
   let discountAmount = 0;
   // ✅ Fixed coupon handling
   if (this.coupon && this.coupon.code) {
-    discountAmount = this.coupon.discountAmount || 0;
-
-    // Recalculate if needed (when cart total changes)
-    if (this.coupon.type === 'percentage') {
-      discountAmount = (this.totalAmount * this.coupon.discount) / 100;
+    if (this.coupon.type === 'freebie' || this.coupon.offerType === 'FREEBIE') {
+      discountAmount = 0;
+    } else if (this.coupon.type === 'percentage') {
+      discountAmount = (this.eligibleSubtotal * this.coupon.discount) / 100;
+      if (this.coupon.maxDiscount) {
+        discountAmount = Math.min(discountAmount, this.coupon.maxDiscount);
+      }
     } else if (this.coupon.type === 'fixed') {
-      discountAmount = Math.min(this.coupon.discount, this.totalAmount);
+      discountAmount = Math.min(this.coupon.discount, this.eligibleSubtotal);
+    } else {
+      discountAmount = this.coupon.discountAmount || 0;
     }
 
-    discountAmount = roundCurrency(Math.min(this.totalAmount, Math.max(0, discountAmount)));
+    discountAmount = roundCurrency(Math.min(this.eligibleSubtotal, Math.max(0, discountAmount)));
     this.coupon.discountAmount = discountAmount;
   } else {
     this.coupon = null;
+    this.freebieItem = null;
   }
 
   let taxRate = 5;

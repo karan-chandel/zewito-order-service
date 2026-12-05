@@ -38,7 +38,9 @@ const idempotency = (options = {}) => {
       const normalizedPayload = {
         userId: userId.toString(),
         restaurantId: req.body?.restaurantId || "",
-        items: (req.body?.items || []).map((i) => ({
+        couponCode: typeof req.body?.couponCode === "string" ? req.body.couponCode.trim().toUpperCase() : "",
+        addressId: req.body?.addressId || req.body?.deliveryAddressId || "",
+        items: (Array.isArray(req.body?.items) ? req.body.items : []).map((i) => ({
           id: i.menuItemId || i.itemId,
           qty: i.quantity,
           price: i.price,

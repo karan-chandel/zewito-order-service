@@ -304,7 +304,7 @@ exports.deleteContactUs = async (req, res, next) => {
 
     // Delete attachment if exists
     if (contactUs.attachment) {
-      const filePath = path.join(__dirname, '..', contactUs.attachment);
+      const filePath = path.join(__dirname, '..', '..', contactUs.attachment);
       if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
       }
