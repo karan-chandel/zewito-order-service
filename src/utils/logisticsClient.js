@@ -142,11 +142,14 @@ const processOrderDeliveryPayout = async (order, rider) => {
     );
 
     if (response.status === 200 && response.data && response.data.success) {
-      const payoutData = response.data.data;
-      console.log(`✅ [LogisticsClient] Payout calculated & wallet credited: ₹${payoutData.totalPayout} for Rider ${rider._id}`);
+      const payoutData = response.data.data || {};
+      const resolvedTotalPayout = Number(
+        payoutData.total_payout ?? payoutData.totalPayout ?? 0
+      );
+      console.log(`✅ [LogisticsClient] Payout calculated & wallet credited: ₹${resolvedTotalPayout} for Rider ${rider._id}`);
       return {
         success: true,
-        totalPayout: payoutData.totalPayout,
+        totalPayout: resolvedTotalPayout,
         payoutBreakdown: payoutData,
         source: "zewito-logistics-service",
       };

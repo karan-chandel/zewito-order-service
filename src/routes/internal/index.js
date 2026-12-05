@@ -149,19 +149,23 @@ router.post("/rider-sync", async (req, res, next) => {
         if (rider?.currentOrder) {
           const order = await Order.findById(rider.currentOrder);
           if (order) {
-            io.to([`user_${order.customerId}`, `restaurant_${order.restaurantId}`]).emit(
-              "rider_location_update",
-              {
-                orderId: order.orderId,
-                location: {
-                  lat: Number(location.lat),
-                  lng: Number(location.lng),
-                  address: location.address || "",
-                },
-                riderId,
-                timestamp: new Date(),
-              }
-            );
+            const locPayload = {
+              orderId: order.orderId,
+              location: {
+                lat: Number(location.lat),
+                lng: Number(location.lng),
+                address: location.address || "",
+              },
+              riderId,
+              timestamp: new Date(),
+            };
+            const targetRooms = [
+              order.customerId ? `user_${order.customerId}` : null,
+              order.restaurantId ? `restaurant_${order.restaurantId}` : null,
+              `order_${order.orderId}`,
+            ].filter(Boolean);
+            io.to(targetRooms).emit("rider_location_update", locPayload);
+            io.to(targetRooms).emit("rider_location_changed", locPayload);
           }
         }
       }
@@ -578,6 +582,89 @@ router.get("/restaurants/:restaurantId/offer-analytics", async (req, res, next) 
 
     const metrics = await getRestaurantOfferAnalytics(restaurantId, req.query.period);
     res.json({ success: true, metrics });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/internal/platform-stats
+ * Aggregated platform overview metrics for zewito-admin-service Dashboard
+ */
+router.get("/platform-stats", async (req, res, next) => {
+  try {
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    const customersCol = mongoose.connection.collection("customers");
+    const [
+      totalCustomers,
+      totalRiders,
+      pendingRiders,
+      totalRestaurants,
+      pendingRestaurants,
+      totalOrders,
+      activeOrders,
+      todaysOrders,
+      revenueAgg,
+      todayRevenueAgg,
+      recentOrdersRaw,
+    ] = await Promise.all([
+      customersCol.countDocuments({ isActive: { $ne: false } }),
+      Rider.countDocuments({ isActive: { $ne: false } }),
+      Rider.countDocuments({ isVerified: false, isActive: { $ne: false } }),
+      Restaurant.countDocuments({}),
+      Restaurant.countDocuments({ verificationStatus: "pending" }),
+      Order.countDocuments({}),
+      Order.countDocuments({ status: { $nin: ["delivered", "cancelled", "failed"] } }),
+      Order.countDocuments({ createdAt: { $gte: startOfToday } }),
+      Order.aggregate([
+        { $match: { status: "delivered" } },
+        { $group: { _id: null, total: { $sum: { $ifNull: ["$finalAmount", "$subtotal"] } } } },
+      ]),
+      Order.aggregate([
+        { $match: { status: "delivered", createdAt: { $gte: startOfToday } } },
+        { $group: { _id: null, total: { $sum: { $ifNull: ["$finalAmount", "$subtotal"] } } } },
+      ]),
+      Order.find({})
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .select("orderId customerId restaurantId finalAmount status paymentMethod paymentStatus createdAt")
+        .populate("customerId", "name phone")
+        .populate("restaurantId", "name")
+        .lean(),
+    ]);
+
+    const totalRevenue = Math.round((revenueAgg[0]?.total || 0) * 100) / 100;
+    const todaysRevenue = Math.round((todayRevenueAgg[0]?.total || 0) * 100) / 100;
+    const recentOrders = recentOrdersRaw.map((o) => ({
+      _id: o._id,
+      orderId: o.orderId || String(o._id),
+      customerId: o.customerId?.name || String(o.customerId || "Customer"),
+      restaurantName: o.restaurantId?.name || "Restaurant",
+      finalAmount: o.finalAmount ?? 0,
+      status: o.status,
+      paymentMethod: o.paymentMethod,
+      createdAt: o.createdAt,
+    }));
+
+    res.json({
+      success: true,
+      data: {
+        totalUsers: totalCustomers + totalRiders + totalRestaurants,
+        totalCustomers,
+        totalRiders,
+        totalRestaurants,
+        pendingRiders,
+        pendingRestaurants,
+        totalOrders,
+        activeOrders,
+        todaysOrders,
+        totalRevenue,
+        todaysRevenue,
+        recentOrders,
+      },
+    });
   } catch (err) {
     next(err);
   }

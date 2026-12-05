@@ -153,6 +153,7 @@ app.use(`/api/user`, require('./src/routes/customer/auth'));
 app.use(`/api/${API_VERSION}/auth`, require('./src/routes/rider/auth'));
 app.use(`/api/${API_VERSION}/auth`, require('./src/routes/restaurant/auth'));
 app.use(`/api/${API_VERSION}/auth/restaurant`, require('./src/routes/restaurant/auth'));
+app.use(`/api/${API_VERSION}/restaurant/auth`, require('./src/routes/restaurant/auth'));
 app.use(`/api/${API_VERSION}/auth/rider`, require('./src/routes/rider/auth'));
 app.use(`/api/${API_VERSION}/register`, require('./src/routes/rider/auth'));
 app.use(`/api/${API_VERSION}/register`, require('./src/routes/restaurant/auth'));

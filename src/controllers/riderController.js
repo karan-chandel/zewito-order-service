@@ -914,7 +914,10 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     { _id: order._id, riderId: rider._id, status: { $in: allowedFromStatuses } },
     { $set: setUpdate, $push: { statusHistory: statusHistoryEntry } },
     { new: true }
-  );
+  )
+    .populate('customerId', 'name phone')
+    .populate('restaurantId', 'name address contact coordinates')
+    .populate('riderId', 'name phone vehicleNo vehicleType');
 
   if (!claimedOrder) {
     return res.status(409).json({
@@ -1214,6 +1217,23 @@ exports.getRiderHistory = async (req, res, next) => {
         hasNext: page < Math.ceil(total / limit),
         hasPrev: page > 1
       }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.rejectOrder = async (req, res, next) => {
+  try {
+    const { orderId } = req.params;
+    const order = await Order.findOne(getOrderQuery(orderId)).select('_id orderId status riderId').lean();
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    return res.json({
+      success: true,
+      message: 'Order offer dismissed',
+      data: { orderId: order.orderId, status: order.status },
     });
   } catch (error) {
     next(error);

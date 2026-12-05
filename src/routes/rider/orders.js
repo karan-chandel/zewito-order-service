@@ -17,6 +17,7 @@ router.get('/available', riderRoles, riderController.getAvailableOrders);
 router.route('/:orderId/accept')
   .put(riderRoles, riderController.acceptOrder)
   .post(riderRoles, riderController.acceptOrder);
+router.post('/:orderId/reject', riderRoles, riderController.rejectOrder);
 router.post('/:orderId/pickup', riderRoles, riderController.pickupOrderWithOtp);
 router.get('/accepted', riderRoles, riderController.getAcceptedOrders);
 router.get('/current', riderRoles, riderController.getCurrentOrders);
