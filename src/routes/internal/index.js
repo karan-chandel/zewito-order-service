@@ -304,7 +304,7 @@ router.post("/restaurant-sync", async (req, res, next) => {
     let restDoc = null;
     if (restaurantId && mongoose.Types.ObjectId.isValid(restaurantId)) {
       const restUpdate = {
-        name: restName,
+        ...(businessName || name ? { name: businessName || name } : {}),
         ...(phone ? { "contact.phone": String(phone).trim() } : {}),
         ...(email ? { "contact.email": String(email).trim() } : {}),
         ...(Array.isArray(cuisine) && cuisine.length > 0 ? { cuisine } : {}),
@@ -325,6 +325,7 @@ router.post("/restaurant-sync", async (req, res, next) => {
       };
 
       const restOnInsert = {
+        name: restName,
         isActive: true,
         isOpen: true,
         "address.addressLine1": restAddress.addressLine1 || "Main Road",
@@ -334,10 +335,17 @@ router.post("/restaurant-sync", async (req, res, next) => {
         "contact.phone": restPhone || "9999999999",
         ...(partnerId ? { ownerId: partnerId, createdBy: partnerId } : {}),
       };
+      for (const k of Object.keys(restUpdate)) {
+        delete restOnInsert[k];
+      }
+
+      const updateOps = Object.keys(restUpdate).length > 0
+        ? { $set: restUpdate, $setOnInsert: restOnInsert }
+        : { $setOnInsert: restOnInsert };
 
       restDoc = await Restaurant.findByIdAndUpdate(
         restaurantId,
-        { $set: restUpdate, $setOnInsert: restOnInsert },
+        updateOps,
         { upsert: true, new: true, runValidators: false }
       );
     }

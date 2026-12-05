@@ -617,8 +617,10 @@ async function resolveRestaurantIdForUser(user) {
 // ✅ Get My Orders
 exports.getMyOrders = async (req, res, next) => {
   try {
-    const { page = 1, limit = 10, status } = req.query;
-    const skip = (page - 1) * limit;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+    const status = req.query.status;
+    const skip = (pageNum - 1) * limitNum;
     let filter = {};
 
     if (req.user.role === 'customer') filter.customerId = req.user._id;
@@ -636,7 +638,7 @@ exports.getMyOrders = async (req, res, next) => {
       .populate('riderId', 'name phone vehicleNo currentLocation')
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(parseInt(limit));
+      .limit(limitNum);
 
     if (req.user.role === 'restaurant') {
       ordersQuery = ordersQuery.select('+deliveryInfo.pickupOtp');
@@ -720,15 +722,16 @@ exports.getMyOrders = async (req, res, next) => {
       return orderObj;
     });
 
+    const totalPages = Math.ceil(total / limitNum) || 1;
     res.json({
       success: true,
       data: ordersWithRoute,
       pagination: {
-        currentPage: parseInt(page),
-        totalPages: Math.ceil(total / limit),
+        currentPage: pageNum,
+        totalPages,
         totalOrders: total,
-        hasNext: page < Math.ceil(total / limit),
-        hasPrev: page > 1
+        hasNext: pageNum < totalPages,
+        hasPrev: pageNum > 1
       }
     });
   } catch (err) {
