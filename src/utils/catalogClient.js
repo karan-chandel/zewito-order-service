@@ -646,7 +646,7 @@ const getUserCart = async (userId) => {
 /**
  * Clear user's active cart in Catalog Service once Core Platform confirms checkout
  */
-const clearUserCart = async (userId) => {
+const clearUserCart = async (userId, expectedUpdatedAt) => {
   if (!userId) return null;
   const targetUrl = `${CATALOG_SERVICE_URL.replace(/\/+$/, "")}/internal/v1/cart/user/${encodeURIComponent(String(userId))}`;
   try {
@@ -655,12 +655,16 @@ const clearUserCart = async (userId) => {
     const response = await fetch(targetUrl, {
       method: "DELETE",
       headers: {
+        "Content-Type": "application/json",
         "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
       },
+      body: expectedUpdatedAt ? JSON.stringify({ expectedUpdatedAt }) : undefined,
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
-    return response.ok;
+    if (!response.ok) return false;
+    const result = await response.json();
+    return result?.cleared === true;
   } catch (err) {
     console.warn(`⚠️ [CatalogClient] Failed to clear cart for user ${userId}: ${err.message}`);
     return false;

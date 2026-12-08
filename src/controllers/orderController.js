@@ -408,24 +408,42 @@ exports.createOrder = async (req, res, next) => {
       },
     }).catch((err) => console.warn("Customer schema order update warning:", err.message));
 
-    // ── 8. Clear User Cart (only if cart belongs to this ordered restaurant) ──
-    if (!cart?.restaurantId || String(cart.restaurantId) === String(restaurantId)) {
-      await Cart.findOneAndUpdate(
-        { userId: req.user._id },
+    // ── 8. Clear only the cart snapshot used for checkout ───────────────────
+    // A cart changed on another device while checkout was in progress must survive.
+    const expectedCartUpdatedAt = cart?.updatedAt
+      ? new Date(cart.updatedAt)
+      : null;
+    if (
+      cart &&
+      expectedCartUpdatedAt &&
+      Number.isFinite(expectedCartUpdatedAt.getTime()) &&
+      (!cart.restaurantId || String(cart.restaurantId) === String(restaurantId))
+    ) {
+      const clearResult = await Cart.updateOne(
+        { userId: req.user._id, updatedAt: expectedCartUpdatedAt },
         {
-          items: [],
-          totalAmount: 0,
-          eligibleSubtotal: 0,
-          finalAmount: 0,
-          restaurantId: null,
-          coupon: null,
-          freebieItem: null,
-          couponOptOut: false,
-          offerEvaluation: { appliedOffer: null, nudge: null, upsellNudge: null },
+          $set: {
+            items: [],
+            totalAmount: 0,
+            eligibleSubtotal: 0,
+            finalAmount: 0,
+            restaurantId: null,
+            coupon: null,
+            freebieItem: null,
+            couponOptOut: false,
+            offerEvaluation: { appliedOffer: null, nudge: null, upsellNudge: null },
+          },
         }
       );
+      if (clearResult.modifiedCount === 0) {
+        console.info("[OrderController] Cart changed during checkout; preserving newer cart.");
+      }
       if (catalogClient.clearUserCart) {
-        catalogClient.clearUserCart(req.user._id).catch((err) =>
+        catalogClient.clearUserCart(req.user._id, expectedCartUpdatedAt).then((cleared) => {
+          if (!cleared) {
+            console.info("[OrderController] Catalog cart no longer matches the checkout snapshot; it was not cleared.");
+          }
+        }).catch((err) =>
           console.warn("[OrderController] Distributed Catalog clearCart notice:", err.message)
         );
       }
