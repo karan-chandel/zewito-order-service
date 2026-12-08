@@ -115,6 +115,13 @@ rating: {
     type: String,
     sparse: true
   },
+  verificationStatus: {
+    type: String,
+    enum: ['pending', 'approved', 'rejected'],
+    default: 'pending',
+    index: true
+  },
+  rejectionReason: String,
   ownerId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

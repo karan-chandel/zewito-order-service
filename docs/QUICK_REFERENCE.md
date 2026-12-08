@@ -1,5 +1,7 @@
 # Quick Reference & Testing Guide
 
+> ⚠️ **HISTORICAL REFERENCE (Feb 2026)**: Documents the legacy monolith routes. In the current microservices fleet behind `https://api.zewito.com` (Gateway Port `8000`): Contact Us routes to `zewito-admin-service` (`5053`), restaurant onboarding uses `POST /api/v1/restaurant/restaurants` (`zewito-catalog-service:4001`), and rider onboarding uses `POST /api/v1/rider/auth/*` (`zewito-rider-service:5054`).
+
 ## Quick API Reference
 
 ### Contact Us

@@ -1,5 +1,7 @@
 # API Documentation - Contact Us, Restaurant & Rider Registration
 
+> ⚠️ **HISTORICAL API DOC (Feb 2026)**: Written when `FoodBE` ran on Port `5000` with disk `/uploads/`. In the current 6-microservice architecture behind `https://api.zewito.com` (local Gateway `http://localhost:8000`): `/api/v1/contact-us` routes to `zewito-admin-service` (`5053`), restaurant registration uses `/api/v1/restaurant/restaurants` (`zewito-catalog-service:4001`), rider registration uses `/api/v1/rider/auth/*` (`zewito-rider-service:5054`), `/register/*/complete` require JWT auth, and uploads stream to Cloudinary (10MB limit).
+
 ## Overview
 This document provides detailed information about the newly created APIs for:
 1. **Contact Us** - Customer inquiries and support

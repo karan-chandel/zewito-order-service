@@ -65,36 +65,35 @@ The Zewito Backend is structured as an **Enterprise 6-Service Microservices Arch
 
 To ensure bank-grade security, the following security layers are enforced and audited:
 
-### 2.1 Defense-in-Depth Middleware Suite
-1. **Security Headers (`middlewares/security.js`)**:
+### 2.1 Defense-in-Depth Middleware Suite (`src/middlewares/security.js` & `cors.js`)
+1. **Security Headers (`securityHeaders`)**:
    - `X-Content-Type-Options: nosniff` (prevents MIME type spoofing).
    - `X-Frame-Options: SAMEORIGIN` (prevents clickjacking attacks).
    - `X-XSS-Protection: 1; mode=block` (legacy XSS filtering).
    - `Referrer-Policy: strict-origin-when-cross-origin`.
-   - Stripping `X-Powered-By: Express` to hide runtime fingerprints.
+   - `X-Download-Options: noopen` and stripping `X-Powered-By: Express`.
 
-2. **NoSQL Injection Sanitizer (`sanitizeObject`)**:
-   - Recursively strips malicious operator keys (starting with `$` or containing `.`) from `req.body`, `req.query`, and `req.params`.
+2. **NoSQL Injection Sanitizer (`mongoSanitize`)**:
+   - Recursively strips malicious operator keys (starting with `$` or containing `.`) from `req.body`, `req.query` (Express-5-safe `Object.defineProperty`), and `req.params`.
 
 3. **Multi-Tier Rate Limiting**:
-   - **Global Limiter**: 300 requests per 15-minute window per IP.
+   - **Global Limiter**: `RATE_LIMIT_MAX || 2500` requests per 15-minute window per IP (skipped in `development`).
    - **OTP Limiter**: Strict 5 attempts per 5 minutes keyed on `IP + Phone Number` to prevent SMS pumping / OTP brute-force.
 
 4. **Robust Cross-Origin Resource Sharing (CORS)**:
-   - Dynamic regex matching for local development (`/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/`) to seamlessly support dynamic Flutter Web ports without wildcarding production origins.
-   - Dynamic header reflection to avoid preflight drops on custom headers (`Accept`, `Authorization`, `X-Requested-With`).
+   - Dynamic regex matching for local development (`/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/`) when `NODE_ENV !== "production"` plus strict production origin allowlist (`ALLOWED_ORIGINS` / `FRONTEND_URL`).
 
 ---
 
-### 2.2 Critical Vulnerabilities & Remediation Roadmap
+### 2.2 Critical Vulnerabilities & Remediation Status
 
-| # | Vulnerability / Loophole | Risk Level | Threat Scenario | Remediation Status / Action |
+| # | Vulnerability / Loophole | Risk Level | Threat Scenario | Remediation Status |
 |---|--------------------------|------------|-----------------|-----------------------------|
-| 1 | **Client-Side WebSocket State Mutation** | 🔴 HIGH | Clients emitting raw `order_status_update` or `ui_payment_update` over WebSocket without database validation. | **Remediation**: Status mutations must only originate from verified REST endpoints (`PATCH /orders/:id/status`) and be broadcast via server `io.to()`. Disallow client-emitted mutations. |
-| 2 | **In-Memory Rate Limiter in Multi-Instance** | 🟡 MEDIUM | `hits = new Map()` does not sync across horizontally scaled Node processes or PM2 cluster mode. | **Remediation**: Migrate from in-memory Map to `rate-limit-redis` backed by a shared Redis cluster. |
-| 3 | **Socket.io Single-Node Memory Map** | 🟡 MEDIUM | Sockets stored in local process `connectedUsers = { customers: new Map() }`. If backend scales to 2+ instances, sockets on server A cannot message users on server B. | **Remediation**: Install `@socket.io/redis-adapter` so events publish across all cluster nodes. |
-| 4 | **Inter-Service Timing Attack** | 🟡 MEDIUM | Direct string equality `secret !== INTERNAL_SERVICE_SECRET` leaks string character matching timing. | **Remediation**: Use `crypto.timingSafeEqual()` in `zewito-catalog-service/src/middlewares/internalAuth.js`. |
-| 5 | **Double Order / Race Condition during Checkout** | 🔴 HIGH | Rapid concurrent POST requests to `/api/v1/orders` could place duplicate orders against a single cart. | **Remediation**: Use MongoDB atomic transactions (`session.withTransaction`) or a distributed Redis lock (`redlock`) keyed on `cart_${userId}` during order creation. |
+| 1 | **Client-Side WebSocket State Mutation** | 🔴 HIGH | Clients emitting raw status or payment events over WebSocket without DB validation. | ✅ **Implemented**: `src/middlewares/socket.js` validates `socket.userRole` & `canSocketAccessOrder` / `resolveSocketRestaurantIds`; authoritative transitions happen in REST controllers. |
+| 2 | **In-Memory Rate Limiter in Multi-Instance** | 🟡 MEDIUM | `hits = new Map()` does not sync across horizontally scaled Node processes. | ⏳ **Pending (Single-Container Safe)**: Single `core-backend` container in `docker-compose.prod.yml`; migrate to Redis store before multi-replica scaling. |
+| 3 | **Socket.io Single-Node Memory Map** | 🟡 MEDIUM | Sockets in single-instance memory cannot broadcast across replicas. | ✅ **Implemented**: `@socket.io/redis-adapter` + `ioredis` mounted in `src/middlewares/socket.js` with resilient fallback. |
+| 4 | **Inter-Service Timing Attack** | 🟡 MEDIUM | Direct string equality leaks character matching timing. | ✅ **Implemented**: `crypto.timingSafeEqual()` used in `FoodBE/src/routes/internal/index.js` and peer services' `internalAuth.js`. |
+| 5 | **Double Order / Race Condition during Checkout** | 🔴 HIGH | Rapid concurrent POST requests to `/api/v1/orders` could place duplicate orders. | ✅ **Implemented**: `src/middlewares/idempotency.js` (`IdempotencyKey` unique `{key, userId}` lock + 120s TTL) + `offer_guard` lock + atomic coupon `$inc`. |
 
 ---
 
@@ -142,12 +141,17 @@ To scale the platform to 100,000+ daily active users with 99.99% uptime:
 
 | Service | Directory | Default Port | Primary Responsibilities |
 |---------|-----------|--------------|--------------------------|
-| **Core Platform** | `/FoodBE` | `5050` | Auth, Orders, Payments, GPS Sockets, Riders, Admin, Support |
-| **Catalog Service** | `/zewito-catalog-service` | `4001` | Restaurants, Menus, Items, Cart, Coupons |
-| **Admin Portal** | `/FoodFE/admin-portal-food` | `3000` | SuperAdmin & Operational Dashboard |
-| **Restaurant Portal**| `/FoodFE/restaurent-portal`| `3001` | Merchant Menu & Order Acceptance UI |
-| **Delivery Hub** | `/FoodFE/delivery-hub` | `3002` | Customer Web Portal |
-| **Rider Portal** | `/FoodFE/rider-portal` | `3003` | Courier & Logistics Dispatch |
+| **API Gateway** | `/zewito-api-gateway` | `8000` | Reverse proxy, CORS, correlation IDs, `/internal` shield |
+| **Core Order Platform** | `/FoodBE` | `5050` | Orders, Payments, Pickup OTP, GPS Sockets, Dispatch (307 forwards Admin/Support) |
+| **Catalog Service** | `/zewito-catalog-service` | `4001` | Restaurants, Menus, Categories, Pincodes, Cart, Coupons |
+| **Logistics Service** | `/zewito-logistics-service` | `5051` | Rider/Restaurant Payouts, Wallets, Redis GEO Tracking |
+| **Auth & IAM Service** | `/zewito-auth-service` | `5052` | OTP (SMSCloud), JWT/Refresh Rotation, Profiles, Addresses |
+| **Admin Service** | `/zewito-admin-service` | `5053` | SuperAdmin, KYC Approvals, Tickets, Contact Us, Audit Logs |
+| **Rider Service** | `/zewito-rider-service` | `5054` | Rider Onboarding, KYC, Availability, Location |
+| **Delivery Hub** | `/FoodFE/delivery-hub` | `3000` | Customer Web Portal (Next.js 16) |
+| **Restaurant Portal**| `/FoodFE/restaurent-portal`| `3001` | Merchant Menu, KDS & Payout UI (Next.js 16) |
+| **Admin Portal** | `/FoodFE/admin-portal-food` | `3003` | SuperAdmin, KYC & Helpdesk Dashboard (Next.js 16) |
+| **Rider Portal** | `/FoodFE/delivery-partner/rider-portal` | `4200` | Courier Dispatch & Navigation PWA (Angular 22) |
 
 ---
 
@@ -167,13 +171,14 @@ To scale the platform to 100,000+ daily active users with 99.99% uptime:
 
 ---
 
-## 🔄 6. November 2026 Architecture Updates (Tax, KYC & Real-Time Sockets)
+## 🔄 6. November–December 2026 Architecture Updates (Tax, KYC, Sockets & Azure VM)
 
 1. **Authoritative Billing & GST Pipeline**:
-   - Cart (`zewito-catalog-service`), Checkout (`FoodFE/delivery-hub`), and Order creation (`FoodBE/controllers/orderController.js`) all enforce `tax = round2((Math.max(0, subtotal - discount) * taxRate) / 100)` with 2-decimal precision and nullish `taxRate ?? 5` handling for `0%` non-GST outlets.
-2. **Multi-Client Socket.io Topology & Coordinate Guards**:
-   - `FoodBE/middlewares/socket.js` accepts `rider_app_location_update`, `rider_location_update`, `join:rider`, and `rider:duty`, rejecting invalid `(0, 0)` coordinates to prevent distance calculation anomalies (`8,500+ km`).
-   - `updateOrderStatus` emits both `order_status_changed` and `order_status_update`, plus `order:offer:rider` on `ready_for_pickup`.
-3. **Deployment Transition**:
-   - Production hosting uses Render (`zewito-api-gateway-rfll.onrender.com` and service blueprints); legacy Azure Container Apps deployment workflow (`.github/workflows/deploy.yml`) is scheduled for removal.
+   - Cart (`zewito-catalog-service`), Checkout (`FoodFE/delivery-hub`), and Order creation (`FoodBE/src/controllers/orderController.js` + `src/services/orderPricingService.js`) enforce `tax = round2((Math.max(0, subtotal - discount) * taxRate) / 100)` with 2-decimal precision and nullish `taxRate ?? 5` handling for `0%` non-GST outlets.
+2. **Multi-Client Socket.io Topology & Pickup OTP (`src/middlewares/socket.js`, `src/utils/pickupOtp.js`)**:
+   - `src/middlewares/socket.js` accepts `rider_app_location_update`, `rider_location_update`, `join:rider`, and `rider:duty`, rejecting invalid `(0, 0)` coordinates.
+   - `updateOrderStatus` emits `order_status_changed` and `order_status_update`, plus `order:offer:rider` on `ready_for_pickup`.
+   - Added 4-digit pickup OTP handover verification (`POST /api/v1/rider/orders/:orderId/pickup`) and `tests/vegOrderIntegrity.test.js`.
+3. **Production Deployment (Azure Ubuntu VM)**:
+   - Production runs via root `docker-compose.prod.yml` behind Nginx SSL (`https://api.zewito.com`) on an Azure Ubuntu 24.04 VM (`AZURE_SETUP_GUIDE.md`); legacy `.github/workflows/deploy.yml` has been removed from `FoodBE`.
 

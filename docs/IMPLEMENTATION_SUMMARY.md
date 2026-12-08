@@ -1,5 +1,7 @@
 # Implementation Summary: Contact Us, Restaurant & Rider Registration APIs
 
+> ⚠️ **HISTORICAL IMPLEMENTATION NOTE (Feb 2026)**: Documents the original monolith implementation in `FoodBE`. In the current 6-microservice architecture: `/contact-us` is served by `zewito-admin-service` (Port `5053`, 307-forwarded from `FoodBE`), restaurant KYC/profile lives in `zewito-catalog-service` (Port `4001`), rider onboarding lives in `zewito-rider-service` (Port `5054`), `/register/*/complete` require JWT auth, and uploads use `multer.memoryStorage()` + Cloudinary (10MB limit) rather than local `/uploads/`.
+
 ## Overview
 Successfully created comprehensive APIs for:
 1. **Contact Us Page** - Customer inquiries and support management

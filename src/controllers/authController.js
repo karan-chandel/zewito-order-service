@@ -1265,6 +1265,7 @@ exports.completeRestaurant = async (req, res, next) => {
       deliveryTime: deliveryTime || '30-45 mins',
       isActive: false,
       isOpen: false,
+      verificationStatus: 'pending',
       gstNumber: gstNumber || null,
       fssaiNumber: fssaiNumber || null,
       ownerId: userId,
@@ -1288,6 +1289,10 @@ exports.completeRestaurant = async (req, res, next) => {
       if (restaurantData.deliveryTime) updateData.deliveryTime = restaurantData.deliveryTime;
       if (restaurantData.gstNumber) updateData.gstNumber = restaurantData.gstNumber;
       if (restaurantData.fssaiNumber) updateData.fssaiNumber = restaurantData.fssaiNumber;
+      if (!existingRestaurant.verificationStatus || existingRestaurant.verificationStatus === 'rejected') {
+        updateData.verificationStatus = 'pending';
+        updateData.rejectionReason = null;
+      }
 
       if (req.files?.restaurantImages && req.files.restaurantImages.length > 0) {
         const uploadPromises = req.files.restaurantImages.map(async file => {

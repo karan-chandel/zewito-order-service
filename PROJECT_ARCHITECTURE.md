@@ -6,8 +6,10 @@
 **Framework:** Node.js + Express.js  
 **Database:** MongoDB Atlas (`zewito-core-db`)  
 **Real-time Engine:** Socket.io + Redis Pub/Sub Tracking Bridge + Write-Behind Throttling  
-**Port:** `5050` (Local) / Production Render  
+**Port:** `5050` (Local) / Azure VM Docker (`core-backend:5050` behind `https://api.zewito.com`)  
 **Author:** Er. Karan -svg  
+
+> ⚠️ **NOTE ON HISTORICAL SECTIONS BELOW**: Some middle sections of this blueprint retain legacy monolith examples (`food-delivery-CBE`, port `5000`, Twilio, flat `controllers/`/`routes/`). For the live, modularized `FoodBE/src/` implementation, see [FoodBE/README.md](./README.md), [FoodBE/memory.md](./memory.md), and [FoodBE/docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
 > ⚠️ **MICROSERVICES TOPOLOGY NOTICE (6-Service Decoupled Architecture):**  
 > This repository is the **Pure Order Service** (`zewito-order-service`) responsible strictly for Order State Machines, Razorpay Payments, Socket.io Dispatch Rooms, and Live Telemetry Bridges.  
@@ -70,7 +72,7 @@ Zewito Pure Order Platform is the central, mission-critical backend governing:
 
 ### Database & Caching
 ```
-├── MongoDB Atlas - NoSQL cluster (`food-delivery` DB)
+├── MongoDB Atlas - NoSQL cluster (`zewito-core-db`)
 ├── Mongoose ^8.19.1 - MongoDB object modeling
 ├── Redis 7 / ioredis - Geospatial caching, write-behind locks, and Pub/Sub channel
 ```
@@ -125,7 +127,7 @@ Zewito Pure Order Platform is the central, mission-critical backend governing:
                                     └─────────┬─────────┘
                                               │
                                               ▼
-                                    [DB: food-delivery]
+                                    [DB: zewito-core-db]
 ```
 
 ---
@@ -1728,23 +1730,24 @@ npm run dev
 
 ---
 
-**Document Last Updated:** November 26, 2026  
-**Project Status:** Production Microservices Fleet (Render Cloud)  
+**Document Last Updated:** December 2026  
+**Project Status:** Production Microservices Fleet (Azure Ubuntu VM Docker Compose via `https://api.zewito.com`)  
 **Next Review Date:** Q1 2027
 
 ---
 
-## 🔄 RECENT ARCHITECTURE UPDATES (NOVEMBER 25–26, 2026)
+## 🔄 RECENT ARCHITECTURE UPDATES (NOVEMBER–DECEMBER 2026)
 
-1. **GST Billing & Rounding Consistency (`controllers/orderController.js`, `models/Cart.js`)**:
+1. **GST Billing & Rounding Consistency (`src/controllers/orderController.js`, `src/services/orderPricingService.js`, `src/models/Cart.js`)**:
    - Unified 2-decimal `roundCurrency` math matching Catalog `Cart.js` (`billSummary`) and `FoodFE/delivery-hub` checkout: `taxRate` applies after coupon discount (`taxableAmount = Math.max(0, subtotal - discount)`).
-2. **Cross-Service Verification Sync (`routes/internal/index.js`)**:
+2. **Cross-Service Verification Sync (`src/routes/internal/index.js`)**:
    - `POST /api/v1/internal/verify-user` and `POST /api/v1/internal/restaurant-sync` prioritize `ownerId` and match both `_id` and `restaurantId` so Admin KYC approvals sync cleanly across Catalog, Auth, and Core DBs.
-3. **Socket.io Multi-Client Location, Status & Angular Rider Support (`middlewares/socket.js`, `controllers/orderController.js`)**:
+3. **Socket.io Multi-Client Location, Pickup OTP & Angular Rider Support (`src/middlewares/socket.js`, `src/controllers/orderController.js`, `src/utils/pickupOtp.js`)**:
    - Unified rider location broadcast for both `rider_app_location_update` and `rider_location_update`, filtering invalid `(0, 0)` coordinates and emitting across `order_${orderId}`, `order_${_id}`, `user_${customerId}`, and `restaurant_${restaurantId}`.
    - `updateOrderStatus` emits both `order_status_changed` and `order_status_update`, plus `order:offer:rider` (`OrderOfferPayload`) on `ready_for_pickup`; added `join:rider` and `rider:duty` handlers.
-4. **Deployment Pipeline Notice**:
-   - Active production runs via Render (`render.yaml` + `zewito-api-gateway-rfll.onrender.com`); legacy `.github/workflows/deploy.yml` (Azure Container Apps) is marked for removal & secret revocation.
+   - Modularized codebase under `FoodBE/src/` (`controllers/`, `middlewares/`, `models/`, `routes/`, `services/`, `utils/`), added 4-digit pickup OTP verification (`POST /api/v1/rider/orders/:orderId/pickup`), `offer_guard` checkout locks, and `tests/vegOrderIntegrity.test.js`.
+4. **Deployment Pipeline**:
+   - Production runs via root `docker-compose.prod.yml` on the Azure Ubuntu VM behind Nginx SSL (`https://api.zewito.com`); legacy `.github/workflows/deploy.yml` has been removed from `FoodBE`.
 
 ---
 

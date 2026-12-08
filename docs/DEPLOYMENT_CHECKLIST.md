@@ -1,5 +1,7 @@
 # Deployment & Testing Checklist
 
+> ⚠️ **HISTORICAL MONOLITH CHECKLIST (Feb 2026)**: Written for the single-repo `FoodBE` setup prior to microservices extraction. Currently: `FoodBE` runs on Port `5050` (`zewito-core-db`) behind `zewito-api-gateway` (`8000`); `/contact-us` is handled by `zewito-admin-service` (`5053`, 307-redirected from `FoodBE`); restaurant onboarding lives in `zewito-catalog-service` (`4001`); rider onboarding lives in `zewito-rider-service` (`5054`); and file uploads stream directly to Cloudinary (10MB limit, `multer.memoryStorage()`, no disk `/uploads` required). See [FoodBE/docs/ARCHITECTURE.md](./ARCHITECTURE.md) and root [AZURE_SETUP_GUIDE.md](../../AZURE_SETUP_GUIDE.md).
+
 ## Pre-Deployment Checklist
 
 ### Database Setup
