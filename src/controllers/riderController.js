@@ -11,6 +11,14 @@ const { recordRiderLocation, shouldPersistToDb } = require('../utils/redisTracki
 const path = require('path');
 const fs = require('fs');
 
+// Helper to query order by either custom orderId string or Mongo _id
+const getOrderQuery = (id) => ({
+  $or: [
+    { orderId: id },
+    ...(mongoose.Types.ObjectId.isValid(String(id || '')) ? [{ _id: id }] : [])
+  ]
+});
+
 const isValidCoord = (lat, lng) =>
   typeof lat === 'number' &&
   typeof lng === 'number' &&
