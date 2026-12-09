@@ -647,7 +647,7 @@ exports.acceptOrder = async (req, res, next) => {
     const pickupOtpGeneratedAt = existingOrder.deliveryInfo?.pickupOtpGeneratedAt || new Date();
 
     // Atomic rider lock prevents simultaneous multi-order accept race
-    const claimedRider = await Rider.findOneAndUpdate(
+    let claimedRider = await Rider.findOneAndUpdate(
       {
         _id: rider._id,
         isAvailable: true,
@@ -658,10 +658,56 @@ exports.acceptOrder = async (req, res, next) => {
     );
 
     if (!claimedRider) {
-      return res.status(409).json({
-        success: false,
-        message: 'Rider already has an active delivery order'
+      const existingLocalRider = await Rider.findById(rider._id).select('isAvailable currentOrder').lean();
+      const hasActiveOrder = await Order.exists({
+        riderId: rider._id,
+        status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
       });
+
+      if (hasActiveOrder) {
+        return res.status(409).json({
+          success: false,
+          message: 'Rider already has an active delivery order'
+        });
+      }
+
+      if (!existingLocalRider) {
+        // Sync missing Rider shadow doc from zewito-rider-service when no active Core order exists
+        claimedRider = await Rider.findOneAndUpdate(
+          { _id: rider._id },
+          {
+            $setOnInsert: {
+              name: rider.name || `Rider_${String(rider.phone || '').slice(-4)}`,
+              phone: rider.phone,
+              email: rider.email || undefined,
+              vehicleType: rider.vehicleType || 'bike',
+              vehicleNo: rider.vehicleNo || 'NOT_SET',
+              licenseNumber: rider.licenseNumber || 'NOT_SET',
+              isVerified: Boolean(rider.isVerified),
+              verificationStatus: rider.verificationStatus || 'approved',
+              isOnline: Boolean(rider.isOnline),
+              isActive: rider.isActive !== false,
+              currentOrder: null,
+            },
+            $set: { isAvailable: false },
+          },
+          { upsert: true, new: true }
+        );
+      } else {
+        // Heal stale local Rider lock when no active order actually exists
+        claimedRider = await Rider.findOneAndUpdate(
+          { _id: rider._id },
+          { $set: { isAvailable: false, currentOrder: null } },
+          { new: true }
+        );
+      }
+
+      if (!claimedRider) {
+        return res.status(409).json({
+          success: false,
+          message: 'Rider already has an active delivery order'
+        });
+      }
     }
 
     // Atomic conditional update prevents concurrent double-accept race conditions
