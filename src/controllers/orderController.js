@@ -18,6 +18,7 @@ const Coupon = require("../models/Coupon");
 const Rider = require("../models/Rider");
 const IdempotencyKey = require("../models/IdempotencyKey");
 const catalogClient = require("../utils/catalogClient");
+const riderClient = require("../utils/riderClient");
 const {
   getCustomerRestaurantOrderCount,
   getCustomerCouponUsageCounts,
@@ -1006,14 +1007,31 @@ exports.updateOrderStatus = async (req, res, next) => {
     // 🛵 Sync rider status when order reaches terminal state (delivered or cancelled)
     if (order.riderId && (status === 'delivered' || status === 'cancelled')) {
       const riderMongoId = (order.riderId?._id || order.riderId);
-      await Rider.findByIdAndUpdate(riderMongoId, {
-        $set: { isAvailable: true, currentOrder: null },
-        $inc: {
-          totalDeliveries: 1,
-          completedDeliveries: status === 'delivered' ? 1 : 0,
-          cancelledDeliveries: status === 'cancelled' ? 1 : 0
-        }
-      }).catch(err => console.error("Error updating rider status on order complete/cancel:", err));
+      await Promise.all([
+        Rider.findByIdAndUpdate(riderMongoId, {
+          $set: { isAvailable: true, currentOrder: null },
+          ...(statusChanged
+            ? {
+                $inc: {
+                  totalDeliveries: 1,
+                  completedDeliveries: status === 'delivered' ? 1 : 0,
+                  cancelledDeliveries: status === 'cancelled' ? 1 : 0
+                }
+              }
+            : {})
+        }).catch(err => console.error("Error updating rider status on order complete/cancel:", err)),
+        riderClient.syncRiderStats(riderMongoId, {
+          isAvailable: true,
+          currentOrder: null,
+          ...(statusChanged
+            ? {
+                incrementTotalDeliveries: 1,
+                incrementCompletedDeliveries: status === 'delivered' ? 1 : 0,
+                incrementCancelledDeliveries: status === 'cancelled' ? 1 : 0,
+              }
+            : {}),
+        }).catch(() => {}),
+      ]);
     }
 
     const updatedOrder = await Order.findById(order._id)
@@ -1211,10 +1229,17 @@ exports.cancelOrder = async (req, res, next) => {
     // 🛵 Release assigned rider if order is cancelled
     if (order.riderId) {
       const riderMongoId = (order.riderId?._id || order.riderId);
-      await Rider.findByIdAndUpdate(riderMongoId, {
-        $set: { isAvailable: true, currentOrder: null },
-        $inc: { cancelledDeliveries: 1 }
-      }).catch(err => console.error("Error releasing rider on order cancellation:", err));
+      await Promise.all([
+        Rider.findByIdAndUpdate(riderMongoId, {
+          $set: { isAvailable: true, currentOrder: null },
+          $inc: { cancelledDeliveries: 1 }
+        }).catch(err => console.error("Error releasing rider on order cancellation:", err)),
+        riderClient.syncRiderStats(riderMongoId, {
+          isAvailable: true,
+          currentOrder: null,
+          incrementCancelledDeliveries: 1,
+        }).catch(() => {}),
+      ]);
     }
     const io = req.app?.get("io") || req.io;
     if (io) {
@@ -1307,10 +1332,19 @@ exports.assignRider = async (req, res, next) => {
     }
 
     // Free previously assigned rider if reassigned
-    if (order.riderId && order.riderId.toString() !== riderId.toString()) {
-      await Rider.findByIdAndUpdate(order.riderId, {
-        $set: { isAvailable: true, currentOrder: null }
-      }).catch(() => {});
+    const previousRiderId = order.riderId && order.riderId.toString() !== riderId.toString()
+      ? order.riderId
+      : null;
+    if (previousRiderId) {
+      await Promise.all([
+        Rider.findByIdAndUpdate(previousRiderId, {
+          $set: { isAvailable: true, currentOrder: null }
+        }).catch(() => {}),
+        riderClient.syncRiderStats(previousRiderId, {
+          isAvailable: true,
+          currentOrder: null,
+        }).catch(() => {}),
+      ]);
     }
 
     order.riderId = riderId;
@@ -1326,6 +1360,11 @@ exports.assignRider = async (req, res, next) => {
     const pickupOtp = ensureOrderPickupOtp(order);
 
     await order.save();
+
+    await riderClient.syncRiderStats(riderId, {
+      isAvailable: false,
+      currentOrder: order._id,
+    }).catch(() => {});
 
     const io = req.app.get('io');
     if (io) {

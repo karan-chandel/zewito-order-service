@@ -50,7 +50,7 @@ router.use(internalAuth);
  */
 router.post("/rider-sync", async (req, res, next) => {
   try {
-    const { riderId, riderName, phone, isOnline, isAvailable, location, profile } = req.body;
+    const { riderId, riderName, phone, isOnline, isAvailable, currentOrder, location, profile } = req.body;
     if (!riderId && !phone && !profile?.phone) {
       return res.status(400).json({ success: false, error: "riderId or phone is required" });
     }
@@ -62,6 +62,9 @@ router.post("/rider-sync", async (req, res, next) => {
     }
     if (typeof isOnline === "boolean") updateSet.isOnline = isOnline;
     if (typeof isAvailable === "boolean") updateSet.isAvailable = isAvailable;
+    if (currentOrder === null || (currentOrder && mongoose.Types.ObjectId.isValid(String(currentOrder)))) {
+      updateSet.currentOrder = currentOrder;
+    }
     if (effectivePhone) updateSet.phone = effectivePhone;
     if (location && location.lat !== undefined && location.lng !== undefined) {
       updateSet.currentLocation = {
@@ -490,8 +493,8 @@ router.post("/sync-customer", async (req, res, next) => {
     const isPlaceholder = (n) => !n || /^User[_\d]+/i.test(String(n).trim()) || /^Rider[_\d]+/i.test(String(n).trim());
 
     const updateFields = {};
-    if (phone) updateFields.phone = phone.trim();
-    if (email !== undefined) updateFields.email = email.trim();
+    if (typeof phone === "string" && phone.trim()) updateFields.phone = phone.trim();
+    if (typeof email === "string") updateFields.email = email.trim();
     if (profilePicture !== undefined) updateFields.profilePicture = profilePicture;
     if (Array.isArray(addresses)) updateFields.addresses = addresses;
     if (typeof isVerified === "boolean") updateFields.isVerified = isVerified;
@@ -507,7 +510,7 @@ router.post("/sync-customer", async (req, res, next) => {
     }
 
     // Only set name if provided name is real, or if existing has placeholder/empty
-    if (name !== undefined) {
+    if (name !== undefined && name !== null) {
       const trimmedName = String(name).trim();
       if (!isPlaceholder(trimmedName) || !existingCustomer || isPlaceholder(existingCustomer.name)) {
         updateFields.name = trimmedName;
@@ -680,6 +683,34 @@ router.get("/platform-stats", async (req, res, next) => {
         todaysRevenue,
         recentOrders,
       },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/internal/rider/:riderId/active-order
+ * Authoritative Core Order check used by zewito-rider-service to detect stale currentOrder locks.
+ */
+router.get("/rider/:riderId/active-order", async (req, res, next) => {
+  try {
+    const { riderId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(riderId)) {
+      return res.status(400).json({ success: false, error: "Invalid riderId" });
+    }
+
+    const activeOrder = await Order.findOne({
+      riderId,
+      status: { $in: ["assigned_to_rider", "picked_up", "out_for_delivery", "arrived_at_location"] },
+    })
+      .select("_id orderId status")
+      .lean();
+
+    res.json({
+      success: true,
+      hasActiveOrder: Boolean(activeOrder),
+      activeOrder: activeOrder || null,
     });
   } catch (err) {
     next(err);

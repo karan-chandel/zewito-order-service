@@ -394,10 +394,10 @@ exports.updateRiderAvailability = async (req, res, next) => {
 
     const goingOfflineOrUnavailable = isOnline === false || isAvailable === false;
     if (goingOfflineOrUnavailable) {
-      const activeOrder = rider.currentOrder || (await Order.findOne({
+      const activeOrder = await Order.findOne({
         riderId: rider._id,
         status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
-      }).select('_id orderId').lean());
+      }).select('_id orderId').lean();
 
       if (activeOrder) {
         return res.status(409).json({
@@ -405,8 +405,12 @@ exports.updateRiderAvailability = async (req, res, next) => {
           code: 'ACTIVE_ORDER_IN_PROGRESS',
           error: 'Cannot go offline or mark unavailable while an active order is in progress',
           message: 'Complete your current active order before going offline',
-          currentOrder: activeOrder._id || activeOrder
+          currentOrder: activeOrder._id
         });
+      }
+
+      if (rider.currentOrder) {
+        rider.currentOrder = null;
       }
     }
 
@@ -609,11 +613,30 @@ exports.getAvailableOrders = async (req, res, next) => {
 exports.acceptOrder = async (req, res, next) => {
   try {
     const rider = await riderClient.getRiderById(req.user._id, req.user.phone);
-    if (!rider || !rider.isVerified || !rider.isOnline || !rider.isAvailable || rider.currentOrder) {
+    if (!rider || !rider.isVerified || !rider.isOnline || !rider.isAvailable) {
       return res.status(400).json({
         success: false,
         message: 'Rider is not online, verified, and available'
       });
+    }
+
+    if (rider.currentOrder) {
+      const hasRealActiveOrder = await Order.exists({
+        riderId: rider._id,
+        status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
+      });
+      if (hasRealActiveOrder) {
+        return res.status(409).json({
+          success: false,
+          message: 'Rider already has an active delivery order'
+        });
+      }
+      // Heal stale currentOrder lock before accepting a new order
+      rider.currentOrder = null;
+      await Promise.all([
+        Rider.findByIdAndUpdate(rider._id, { $set: { currentOrder: null } }).catch(() => {}),
+        riderClient.syncRiderStats(rider._id, { currentOrder: null }).catch(() => {}),
+      ]);
     }
 
     const orderQuery = {
@@ -1153,13 +1176,42 @@ exports.updateOrderStatusByRider = async (req, res, next) => {
 // ✅ Get Current Assigned Orders
 exports.getCurrentOrders = async (req, res, next) => {
   try {
-    const currentOrders = await Order.find({
-      riderId: req.user._id,
-      status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
-    })
-      .populate('restaurantId', 'name address coordinates')
-      .populate('customerId', 'name phone deliveryAddress')
-      .sort({ 'deliveryInfo.assignedAt': -1 });
+    const ACTIVE_STATUSES = ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'];
+    const resolvedRider = await riderClient.getRiderById(req.user._id, req.user.phone).catch(() => null);
+    const candidateRiderIds = [...new Set(
+      [req.user._id, resolvedRider?._id]
+        .filter(Boolean)
+        .map((id) => String(id))
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    )];
+
+    let currentOrders = candidateRiderIds.length > 0
+      ? await Order.find({
+          riderId: { $in: candidateRiderIds },
+          status: { $in: ACTIVE_STATUSES }
+        })
+          .populate('restaurantId', 'name address coordinates')
+          .populate('customerId', 'name phone deliveryAddress')
+          .sort({ 'deliveryInfo.assignedAt': -1 })
+      : [];
+
+    // Fallback + stale ghost-lock auto-heal when rider.currentOrder exists but query returned empty
+    const staleOrderRef = resolvedRider?.currentOrder;
+    if (currentOrders.length === 0 && staleOrderRef && mongoose.Types.ObjectId.isValid(String(staleOrderRef))) {
+      const refOrder = await Order.findById(staleOrderRef)
+        .populate('restaurantId', 'name address coordinates')
+        .populate('customerId', 'name phone deliveryAddress');
+
+      if (refOrder && ACTIVE_STATUSES.includes(refOrder.status) && (!refOrder.riderId || candidateRiderIds.includes(String(refOrder.riderId)))) {
+        currentOrders = [refOrder];
+      } else {
+        const targetRiderId = resolvedRider?._id || req.user._id;
+        await Promise.all([
+          Rider.findByIdAndUpdate(targetRiderId, { $set: { isAvailable: true, currentOrder: null } }).catch(() => {}),
+          riderClient.syncRiderStats(targetRiderId, { isAvailable: true, currentOrder: null }).catch(() => {}),
+        ]);
+      }
+    }
 
     const sanitizedCurrent = currentOrders.map((d) => {
       const obj = d.toObject();
