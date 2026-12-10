@@ -4,6 +4,7 @@ const mongoose = require("mongoose");
 const router = express.Router();
 const { INTERNAL_SERVICE_SECRET } = require("../../config/config");
 const Rider = require("../../models/Rider");
+const Customer = require("../../models/Customer");
 const Order = require("../../models/Order");
 const User = require("../../models/User");
 const RestaurantUser = require("../../models/RestaurantUser");
@@ -496,12 +497,13 @@ router.post("/sync-customer", async (req, res, next) => {
     if (typeof isVerified === "boolean") updateFields.isVerified = isVerified;
     else updateFields.isVerified = true;
 
-    // Fetch existing customer to protect real name from placeholder overwrite
+    // Fetch existing customer (check userId first, then phone fallback to prevent duplicate-phone upsert errors)
     let existingCustomer = null;
     if (userId && mongoose.Types.ObjectId.isValid(userId)) {
       existingCustomer = await Customer.findById(userId);
-    } else if (phone) {
-      existingCustomer = await Customer.findOne({ phone: phone.trim() });
+    }
+    if (!existingCustomer && updateFields.phone) {
+      existingCustomer = await Customer.findOne({ phone: updateFields.phone });
     }
 
     // Only set name if provided name is real, or if existing has placeholder/empty
@@ -513,10 +515,24 @@ router.post("/sync-customer", async (req, res, next) => {
     }
 
     let customer = null;
-    if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-      customer = await Customer.findByIdAndUpdate(userId, { $set: updateFields }, { new: true, upsert: true });
-    } else if (phone) {
-      customer = await Customer.findOneAndUpdate({ phone: phone.trim() }, { $set: updateFields }, { new: true, upsert: true });
+    if (existingCustomer) {
+      customer = await Customer.findByIdAndUpdate(
+        existingCustomer._id,
+        { $set: updateFields },
+        { new: true }
+      );
+    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+      customer = await Customer.findByIdAndUpdate(
+        userId,
+        { $set: updateFields, $setOnInsert: { role: "customer", isActive: true } },
+        { new: true, upsert: true }
+      );
+    } else if (updateFields.phone) {
+      customer = await Customer.findOneAndUpdate(
+        { phone: updateFields.phone },
+        { $set: updateFields, $setOnInsert: { role: "customer", isActive: true } },
+        { new: true, upsert: true }
+      );
     }
 
     if (customer?._id && User) {
