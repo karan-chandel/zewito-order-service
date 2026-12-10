@@ -570,23 +570,31 @@ exports.getAvailableOrders = async (req, res, next) => {
 
     const availableOrders = await Order.find({
       status: 'ready_for_pickup',
-      $or: [{ riderId: { $exists: false } }, { riderId: null }]
+      $or: [{ riderId: { $exists: false } }, { riderId: null }],
+      rejectedByRiders: { $ne: rider._id },
     })
       .populate('restaurantId', 'name address coordinates')
       .populate('customerId', 'name phone')
-      .limit(20);
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
 
     const ordersWithDistance = availableOrders.map(order => {
       const { deliveryDistance, estimatedEarnings } = computeOrderDistanceAndEarnings(order);
 
       return {
-        ...order.toObject(),
+        ...order,
         deliveryDistance,
         estimatedEarnings
       };
     });
 
-    ordersWithDistance.sort((a, b) => a.deliveryDistance - b.deliveryDistance);
+    ordersWithDistance.sort((a, b) => {
+      if (a.deliveryDistance !== b.deliveryDistance) {
+        return a.deliveryDistance - b.deliveryDistance;
+      }
+      return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+    });
 
     res.json({
       success: true,
@@ -1280,14 +1288,27 @@ exports.getRiderHistory = async (req, res, next) => {
 exports.rejectOrder = async (req, res, next) => {
   try {
     const { orderId } = req.params;
-    const order = await Order.findOne(getOrderQuery(orderId)).select('_id orderId status riderId').lean();
+    const rider = await riderClient.getRiderById(req.user._id, req.user.phone).catch(() => null);
+    const riderObjectId = rider?._id || req.user._id || req.user.riderId;
+
+    const update =
+      riderObjectId && mongoose.Types.ObjectId.isValid(String(riderObjectId))
+        ? { $addToSet: { rejectedByRiders: new mongoose.Types.ObjectId(String(riderObjectId)) } }
+        : null;
+
+    const order = update
+      ? await Order.findOneAndUpdate(getOrderQuery(orderId), update, { new: true })
+          .select('_id orderId status riderId')
+          .lean()
+      : await Order.findOne(getOrderQuery(orderId)).select('_id orderId status riderId').lean();
+
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
     return res.json({
       success: true,
       message: 'Order offer dismissed',
-      data: { orderId: order.orderId, status: order.status },
+      data: { rejected: true, orderId: order.orderId, status: order.status },
     });
   } catch (error) {
     next(error);

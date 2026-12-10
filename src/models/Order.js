@@ -193,6 +193,12 @@ const orderSchema = new mongoose.Schema({
   restaurantRating: { type: Number, min: 1, max: 5 },
   restaurantReview: String,
 
+  // Riders who skipped/rejected this offer so it does not reappear on refresh
+  rejectedByRiders: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Rider',
+  }],
+
   // 🛡️ Checkout Idempotency Key (TSK-203)
   idempotencyKey: {
     type: String,
@@ -229,6 +235,7 @@ orderSchema.pre('save', function (next) {
 
 // Index for delivery and order history queries
 orderSchema.index({ status: 1 });
+orderSchema.index({ status: 1, createdAt: -1 });
 orderSchema.index({ riderId: 1, status: 1 });
 orderSchema.index({ customerId: 1, createdAt: -1 });
 orderSchema.index({ customerId: 1, restaurantId: 1, status: 1 });

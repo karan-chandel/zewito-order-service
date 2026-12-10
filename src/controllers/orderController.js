@@ -1098,6 +1098,8 @@ exports.updateOrderStatus = async (req, res, next) => {
           rLat && rLng && cLat && cLng ? calculateDistance(rLat, rLng, cLat, cLng) : 2.0;
 
         io.to("riders_room").emit("order:offer:rider", {
+          _id: updatedOrder._id,
+          resourceId: updatedOrder._id,
           orderId: updatedOrder.orderId,
           restaurantName: updatedOrder.restaurantId?.name || "Restaurant",
           restaurantAddress: routeSnapshot?.restaurantLocation?.address || "",
