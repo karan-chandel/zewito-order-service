@@ -36,6 +36,11 @@ const customerSchema = new mongoose.Schema({
   loyaltyPoints: { type: Number, default: 0 },
   totalOrders: { type: Number, default: 0 },
   totalSpent: { type: Number, default: 0 },
+  consentAccepted: { type: Boolean, default: false },
+  consentAcceptedAt: Date,
+  consentVersion: { type: String, default: "v1.0" },
+  consentText: { type: String, default: "" },
+  consentIp: { type: String, select: false },
 
   reviews: [{
     orderId: { type: String },

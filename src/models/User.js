@@ -25,7 +25,12 @@ const userSchema = new mongoose.Schema({
   },
   isVerified: { type: Boolean, default: false },
   isActive: { type: Boolean, default: true },
-  lastLogin: Date
+  lastLogin: Date,
+  consentAccepted: { type: Boolean, default: false },
+  consentAcceptedAt: Date,
+  consentVersion: { type: String, default: "v1.0" },
+  consentText: { type: String, default: "" },
+  consentIp: { type: String, select: false }
 }, { 
   timestamps: true,
   strictPopulate: false 

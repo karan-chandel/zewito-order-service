@@ -485,7 +485,20 @@ router.get("/restaurants/:restaurantId/analytics", async (req, res, next) => {
  */
 router.post("/sync-customer", async (req, res, next) => {
   try {
-    const { userId, name, phone, email, profilePicture, addresses, isVerified } = req.body;
+    const {
+      userId,
+      name,
+      phone,
+      email,
+      profilePicture,
+      addresses,
+      isVerified,
+      consentAccepted,
+      consentAcceptedAt,
+      consentVersion,
+      consentText,
+      consentIp,
+    } = req.body;
     if (!userId && !phone) {
       return res.status(400).json({ success: false, error: "userId or phone is required" });
     }
@@ -499,6 +512,19 @@ router.post("/sync-customer", async (req, res, next) => {
     if (Array.isArray(addresses)) updateFields.addresses = addresses;
     if (typeof isVerified === "boolean") updateFields.isVerified = isVerified;
     else updateFields.isVerified = true;
+    if (consentAccepted === true || consentAccepted === "true") {
+      updateFields.consentAccepted = true;
+      updateFields.consentAcceptedAt = consentAcceptedAt ? new Date(consentAcceptedAt) : new Date();
+      if (typeof consentVersion === "string" && consentVersion.trim()) {
+        updateFields.consentVersion = consentVersion.trim().slice(0, 20);
+      }
+      if (typeof consentText === "string" && consentText.trim()) {
+        updateFields.consentText = consentText.trim().slice(0, 500);
+      }
+      if (typeof consentIp === "string" && consentIp.trim()) {
+        updateFields.consentIp = consentIp.trim();
+      }
+    }
 
     // Fetch existing customer (check userId first, then phone fallback to prevent duplicate-phone upsert errors)
     let existingCustomer = null;
