@@ -504,7 +504,7 @@ exports.updateRiderLocation = async (req, res, next) => {
       await rider.save().catch(err => console.warn('⚠️ [Rider DB Write-Behind]', err.message));
     }
 
-    // 4. Emit real-time tracking events to sockets
+    // 4. Emit real-time tracking events & sync order tracking caches
     const io = req.app.get('io');
     if (io) {
       io.to(`rider_${rider._id}`).emit('rider_location_updated', {
@@ -513,12 +513,15 @@ exports.updateRiderLocation = async (req, res, next) => {
         address: effectiveAddress,
         timestamp: new Date()
       });
+    }
 
-      if (rider.currentOrder) {
-        const order = await Order.findById(rider.currentOrder);
-        if (order) {
+    let activeOrder = null;
+    if (rider.currentOrder) {
+      activeOrder = await Order.findById(rider.currentOrder);
+      if (activeOrder) {
+        if (io) {
           const trackingPayload = {
-            orderId: order.orderId,
+            orderId: activeOrder.orderId,
             riderId: rider._id,
             riderName: rider.name,
             lat: numericLat,
@@ -529,23 +532,33 @@ exports.updateRiderLocation = async (req, res, next) => {
             timestamp: new Date()
           };
 
-          io.to(`order_${order.orderId}`).emit('rider_location_changed', trackingPayload);
-          if (order._id && order._id.toString() !== String(order.orderId)) {
-            io.to(`order_${order._id}`).emit('rider_location_changed', trackingPayload);
+          io.to(`order_${activeOrder.orderId}`).emit('rider_location_changed', trackingPayload);
+          if (activeOrder._id && activeOrder._id.toString() !== String(activeOrder.orderId)) {
+            io.to(`order_${activeOrder._id}`).emit('rider_location_changed', trackingPayload);
           }
-
-          // Cache order tracking in Redis as well
-          recordRiderLocation({
-            riderId,
-            lat: numericLat,
-            lng: numericLng,
-            address: effectiveAddress,
-            orderId: order.orderId,
-            riderName: rider.name
-          }).catch(() => {});
         }
+
+        // Cache order tracking in Redis & Logistics tracking service
+        recordRiderLocation({
+          riderId,
+          lat: numericLat,
+          lng: numericLng,
+          address: effectiveAddress,
+          orderId: activeOrder.orderId,
+          riderName: rider.name
+        }).catch(() => {});
       }
     }
+
+    logisticsClient.forwardGeoping({
+      riderId,
+      lat: numericLat,
+      lng: numericLng,
+      address: effectiveAddress,
+      orderId: activeOrder?.orderId,
+      riderName: rider.name,
+      status: rider.isAvailable ? 'available' : rider.isOnline ? 'online' : 'offline',
+    }).catch(() => {});
 
     res.json({
       success: true,

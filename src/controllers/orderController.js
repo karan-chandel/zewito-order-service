@@ -19,6 +19,7 @@ const Rider = require("../models/Rider");
 const IdempotencyKey = require("../models/IdempotencyKey");
 const catalogClient = require("../utils/catalogClient");
 const riderClient = require("../utils/riderClient");
+const logisticsClient = require("../utils/logisticsClient");
 const {
   getCustomerRestaurantOrderCount,
   getCustomerCouponUsageCounts,
@@ -126,10 +127,23 @@ exports.createOrder = async (req, res, next) => {
       paymentMethod = "online";
     }
 
-    let cart = await Cart.findOne({ userId: req.user._id });
+    let cartUserId = req.user._id;
+    let cart = await Cart.findOne({ userId: cartUserId });
     if ((!cart || !cart.items || cart.items.length === 0) && catalogClient.getUserCart) {
-      const remoteCart = await catalogClient.getUserCart(req.user._id).catch(() => null);
-      if (remoteCart && Array.isArray(remoteCart.items) && remoteCart.items.length > 0) {
+      let remoteCart = await catalogClient.getUserCart(cartUserId).catch(() => null);
+      if ((!remoteCart || !remoteCart.items || remoteCart.items.length === 0) && req.tokenUserId && String(req.tokenUserId) !== String(cartUserId)) {
+        const tokenLocalCart = await Cart.findOne({ userId: req.tokenUserId });
+        if (tokenLocalCart && tokenLocalCart.items && tokenLocalCart.items.length > 0) {
+          cart = tokenLocalCart;
+          cartUserId = req.tokenUserId;
+        } else {
+          remoteCart = await catalogClient.getUserCart(req.tokenUserId).catch(() => null);
+          if (remoteCart && Array.isArray(remoteCart.items) && remoteCart.items.length > 0) {
+            cartUserId = req.tokenUserId;
+          }
+        }
+      }
+      if ((!cart || !cart.items || cart.items.length === 0) && remoteCart && Array.isArray(remoteCart.items) && remoteCart.items.length > 0) {
         cart = remoteCart;
       }
     }
@@ -421,7 +435,7 @@ exports.createOrder = async (req, res, next) => {
       (!cart.restaurantId || String(cart.restaurantId) === String(restaurantId))
     ) {
       const clearResult = await Cart.updateOne(
-        { userId: req.user._id, updatedAt: expectedCartUpdatedAt },
+        { userId: cartUserId, updatedAt: expectedCartUpdatedAt },
         {
           $set: {
             items: [],
@@ -440,7 +454,7 @@ exports.createOrder = async (req, res, next) => {
         console.info("[OrderController] Cart changed during checkout; preserving newer cart.");
       }
       if (catalogClient.clearUserCart) {
-        catalogClient.clearUserCart(req.user._id, expectedCartUpdatedAt).then((cleared) => {
+        catalogClient.clearUserCart(cartUserId, expectedCartUpdatedAt).then((cleared) => {
           if (!cleared) {
             console.info("[OrderController] Catalog cart no longer matches the checkout snapshot; it was not cleared.");
           }
@@ -758,87 +772,117 @@ exports.getMyOrders = async (req, res, next) => {
   }
 };
 
+async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = false, message = null } = {}) {
+  const { orderId } = req.params;
+  const restaurantPopulateFields = includeOpeningHours
+    ? "name address contact images coordinates openingHours"
+    : "name address contact images coordinates";
+
+  let orderQuery = Order.findOne(getOrderQuery(orderId))
+    .populate("customerId", "name phone addresses")
+    .populate("restaurantId", restaurantPopulateFields)
+    .populate("riderId", "name phone vehicleNo vehicleType currentLocation")
+    .populate("items.menuItemId", "name images category isVeg");
+
+  if (req.user.role === "restaurant") {
+    orderQuery = orderQuery.select("+deliveryInfo.pickupOtp");
+  }
+
+  const order = await orderQuery;
+  if (!order) {
+    res.status(404).json({ success: false, error: "Order not found" });
+    return null;
+  }
+
+  let rawCustomerId = (order.customerId?._id || order.customerId)?.toString() || null;
+  let rawRiderId = (order.riderId?._id || order.riderId)?.toString() || null;
+  if (!rawCustomerId || (!rawRiderId && order.status !== "pending")) {
+    const rawRefs = await Order.findOne(getOrderQuery(orderId))
+      .select("customerId riderId")
+      .lean();
+    if (!rawCustomerId && rawRefs?.customerId) rawCustomerId = String(rawRefs.customerId);
+    if (!rawRiderId && rawRefs?.riderId) rawRiderId = String(rawRefs.riderId);
+  }
+
+  if (req.user.role === "customer") {
+    const callerIds = [String(req.user._id), req.tokenUserId ? String(req.tokenUserId) : null].filter(Boolean);
+    if (!rawCustomerId || !callerIds.includes(rawCustomerId)) {
+      res.status(403).json({ success: false, error: "Not authorized" });
+      return null;
+    }
+  }
+
+  if (req.user.role === "restaurant") {
+    const resolvedResId = await resolveRestaurantIdForUser(req.user);
+    if (!resolvedResId) {
+      res.status(403).json({ success: false, error: "Restaurant profile not linked to this partner account" });
+      return null;
+    }
+    const orderResId = (order.restaurantId?._id || order.restaurantId)?.toString();
+    if (!orderResId || orderResId !== resolvedResId) {
+      res.status(403).json({ success: false, error: "Not authorized: This order belongs to another restaurant" });
+      return null;
+    }
+  }
+
+  if (req.user.role === "rider") {
+    const riderIds = [String(req.user._id), req.tokenUserId ? String(req.tokenUserId) : null].filter(Boolean);
+    if (!rawRiderId || !riderIds.includes(rawRiderId)) {
+      res.status(403).json({ success: false, error: "Not authorized" });
+      return null;
+    }
+  }
+
+  const orderObj = order.toObject();
+  const route = buildRoute(orderObj);
+  if (route) {
+    orderObj.route = route;
+  }
+
+  if (orderObj.riderLocation) {
+    orderObj.currentRiderLocation = {
+      lat: orderObj.riderLocation.lat,
+      lng: orderObj.riderLocation.lng,
+      address: orderObj.riderLocation.address,
+      updatedAt: orderObj.riderLocation.updatedAt,
+    };
+  }
+
+  const singleDeliveryReceiver =
+    orderObj.deliveryAddress?.receiverName ||
+    orderObj.deliveryAddress?.name;
+
+  if (!orderObj.customerId) {
+    orderObj.customerId = {
+      _id: rawCustomerId,
+      name: singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_") ? singleDeliveryReceiver : "Customer",
+      phone: orderObj.deliveryAddress?.receiverPhone || "",
+    };
+  } else if (!orderObj.customerId.name || orderObj.customerId.name.startsWith("User_")) {
+    if (singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_")) {
+      orderObj.customerId.name = singleDeliveryReceiver;
+    }
+  }
+
+  orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
+  enrichOrderTiming(orderObj);
+  if (req.user.role === "restaurant") {
+    orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
+  } else {
+    stripPickupOtp(orderObj);
+  }
+
+  return res.json({
+    success: true,
+    ...(message ? { message } : {}),
+    data: orderObj,
+  });
+}
+
 // ✅ Get Single Order
 exports.getOrderById = async (req, res, next) => {
   try {
-    const { orderId } = req.params;
-    let orderQuery = Order.findOne(getOrderQuery(orderId))
-      .populate('customerId', 'name phone addresses')
-      .populate('restaurantId', 'name address contact images coordinates openingHours')
-      .populate('riderId', 'name phone vehicleNo vehicleType currentLocation')
-      .populate('items.menuItemId', 'name images category isVeg');
-
-    if (req.user.role === 'restaurant') {
-      orderQuery = orderQuery.select('+deliveryInfo.pickupOtp');
-    }
-
-    const order = await orderQuery;
-
-    if (!order) return res.status(404).json({ success: false, error: "Order not found" });
-
-    if (req.user.role === 'customer') {
-      const orderCustId = (order.customerId?._id || order.customerId)?.toString();
-      if (!orderCustId || orderCustId !== req.user._id.toString())
-        return res.status(403).json({ success: false, error: "Not authorized" });
-    }
-
-    if (req.user.role === 'restaurant') {
-      const resolvedResId = await resolveRestaurantIdForUser(req.user);
-      if (!resolvedResId) {
-        return res.status(403).json({ success: false, error: "Restaurant profile not linked to this partner account" });
-      }
-      const orderResId = (order.restaurantId?._id || order.restaurantId)?.toString();
-      if (!orderResId || orderResId !== resolvedResId) {
-        return res.status(403).json({ success: false, error: "Not authorized: This order belongs to another restaurant" });
-      }
-    }
-
-    if (req.user.role === 'rider') {
-      const orderRiderId = (order.riderId?._id || order.riderId)?.toString();
-      if (!orderRiderId || orderRiderId !== req.user._id.toString())
-        return res.status(403).json({ success: false, error: "Not authorized" });
-    }
-
-    const orderObj = order.toObject();
-    const route = buildRoute(orderObj);
-    if (route) {
-      orderObj.route = route;
-    }
-
-    if (orderObj.riderLocation) {
-      orderObj.currentRiderLocation = {
-        lat: orderObj.riderLocation.lat,
-        lng: orderObj.riderLocation.lng,
-        address: orderObj.riderLocation.address,
-        updatedAt: orderObj.riderLocation.updatedAt
-      };
-    }
-
-    // 🛡️ Auto-Heal: Replace placeholder User_xxxx with customer's real name from deliveryAddress
-    const singleDeliveryReceiver =
-      orderObj.deliveryAddress?.receiverName ||
-      orderObj.deliveryAddress?.name;
-
-    if (!orderObj.customerId) {
-      orderObj.customerId = {
-        _id: order.customerId,
-        name: (singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_")) ? singleDeliveryReceiver : "Customer",
-        phone: orderObj.deliveryAddress?.receiverPhone || "",
-      };
-    } else if (!orderObj.customerId.name || orderObj.customerId.name.startsWith("User_")) {
-      if (singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_")) {
-        orderObj.customerId.name = singleDeliveryReceiver;
-      }
-    }
-
-    orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
-    enrichOrderTiming(orderObj);
-    if (req.user.role === 'restaurant') {
-      orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
-    } else {
-      stripPickupOtp(orderObj);
-    }
-    res.json({ success: true, data: orderObj });
+    await fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours: true });
   } catch (err) {
     next(err);
   }
@@ -1531,83 +1575,7 @@ exports.regeneratePickupOtp = async (req, res, next) => {
 // ✅ Track Order
 exports.trackOrder = async (req, res, next) => {
   try {
-    const { orderId } = req.params;
-    const order = await Order.findOne(getOrderQuery(orderId))
-      .populate('customerId', 'name phone addresses')
-      .populate('restaurantId', 'name address contact images coordinates')
-      .populate('riderId', 'name phone vehicleNo vehicleType currentLocation')
-      .populate('items.menuItemId', 'name images category isVeg');
-
-    if (!order) return res.status(404).json({ success: false, error: "Order not found" });
-
-    if (req.user.role === 'customer') {
-      const orderCustId = (order.customerId?._id || order.customerId)?.toString();
-      if (!orderCustId || orderCustId !== req.user._id.toString())
-        return res.status(403).json({ success: false, error: "Not authorized" });
-    }
-
-    if (req.user.role === 'restaurant') {
-      const resolvedResId = await resolveRestaurantIdForUser(req.user);
-      if (!resolvedResId) {
-        return res.status(403).json({ success: false, error: "Restaurant profile not linked to this partner account" });
-      }
-      const orderResId = (order.restaurantId?._id || order.restaurantId)?.toString();
-      if (!orderResId || orderResId !== resolvedResId) {
-        return res.status(403).json({ success: false, error: "Not authorized: This order belongs to another restaurant" });
-      }
-    }
-
-    if (req.user.role === 'rider') {
-      const orderRiderId = (order.riderId?._id || order.riderId)?.toString();
-      if (!orderRiderId || orderRiderId !== req.user._id.toString())
-        return res.status(403).json({ success: false, error: "Not authorized" });
-    }
-
-    const orderObj = order.toObject();
-    const route = buildRoute(orderObj);
-    if (route) {
-      orderObj.route = route;
-    }
-
-    if (orderObj.riderLocation) {
-      orderObj.currentRiderLocation = {
-        lat: orderObj.riderLocation.lat,
-        lng: orderObj.riderLocation.lng,
-        address: orderObj.riderLocation.address,
-        updatedAt: orderObj.riderLocation.updatedAt
-      };
-    }
-
-    // 🛡️ Auto-Heal: Replace placeholder User_xxxx with customer's real name from deliveryAddress
-    const singleDeliveryReceiver =
-      orderObj.deliveryAddress?.receiverName ||
-      orderObj.deliveryAddress?.name;
-
-    if (!orderObj.customerId) {
-      orderObj.customerId = {
-        _id: order.customerId,
-        name: (singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_")) ? singleDeliveryReceiver : "Customer",
-        phone: orderObj.deliveryAddress?.receiverPhone || "",
-      };
-    } else if (!orderObj.customerId.name || orderObj.customerId.name.startsWith("User_")) {
-      if (singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_")) {
-        orderObj.customerId.name = singleDeliveryReceiver;
-      }
-    }
-
-    orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
-    enrichOrderTiming(orderObj);
-    if (req.user.role === 'restaurant') {
-      orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
-    } else {
-      stripPickupOtp(orderObj);
-    }
-
-    res.json({
-      success: true,
-      message: "Order found",
-      data: orderObj
-    });
+    await fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours: false, message: "Order found" });
   } catch (err) {
     next(err);
   }
@@ -1648,6 +1616,16 @@ exports.updateRiderLocation = async (req, res, next) => {
     };
 
     await order.save();
+
+    logisticsClient.forwardGeoping({
+      riderId: order.riderId || requesterId,
+      lat: numericLat,
+      lng: numericLng,
+      address,
+      orderId: order.orderId,
+      riderName: req.user?.name || "",
+      status: "online",
+    }).catch(() => {});
 
     const io = req.app.get('io');
     if (io) {

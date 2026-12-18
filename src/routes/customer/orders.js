@@ -13,7 +13,8 @@ router.patch("/:orderId/review", requireRole(['customer']), orderController.addO
 
 // Polymorphic order endpoints (delegates role filtering to orderController)
 router.get("/my-orders", orderController.getMyOrders);
-router.get("/:orderId", orderController.getOrderById);
 router.get("/track/:orderId", orderController.trackOrder);
+router.get("/:orderId/track", orderController.trackOrder);
+router.get("/:orderId", orderController.getOrderById);
 
 module.exports = router;

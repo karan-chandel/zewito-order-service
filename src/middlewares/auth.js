@@ -51,6 +51,7 @@ const authenticateToken = async (req, res, next) => {
       
       req.admin = admin;
       req.user = decoded; // For compatibility with existing code
+      req.tokenUserId = decoded.adminId || decoded.userId || null;
       
     } else {
       // ✅ REGULAR USER TOKEN - Check role-specific collections first to resolve actual Mongoose model
@@ -203,6 +204,7 @@ const authenticateToken = async (req, res, next) => {
       }
       
       req.user = user;
+      req.tokenUserId = decoded.userId || null;
     }
     
     next();

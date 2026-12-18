@@ -177,6 +177,34 @@ const processOrderDeliveryPayout = async (order, rider) => {
   }
 };
 
+const forwardGeoping = async ({ riderId, lat, lng, address = "", orderId, riderName = "", status = "online" }) => {
+  if (!LOGISTICS_SERVICE_URL || !riderId) return null;
+  const targetUrl = `${LOGISTICS_SERVICE_URL.replace(/\/+$/, "")}/api/v1/tracking/geoping`;
+  try {
+    const { status: httpStatus, data } = await postJson(
+      targetUrl,
+      {
+        riderId: String(riderId),
+        lat,
+        lng,
+        address,
+        ...(orderId ? { orderId: String(orderId) } : {}),
+        riderName,
+        status,
+      },
+      {
+        "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
+      },
+      2500
+    );
+    return httpStatus >= 200 && httpStatus < 300 ? data : null;
+  } catch (err) {
+    console.warn(`⚠️ [LogisticsClient] Geoping forward skipped: ${err.message}`);
+    return null;
+  }
+};
+
 module.exports = {
   processOrderDeliveryPayout,
+  forwardGeoping,
 };
