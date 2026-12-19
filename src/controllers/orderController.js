@@ -20,6 +20,7 @@ const IdempotencyKey = require("../models/IdempotencyKey");
 const catalogClient = require("../utils/catalogClient");
 const riderClient = require("../utils/riderClient");
 const logisticsClient = require("../utils/logisticsClient");
+const { getCachedOrderTracking, getCachedRiderPosition } = require("../utils/redisTracking");
 const {
   getCustomerRestaurantOrderCount,
   getCustomerCouponUsageCounts,
@@ -772,6 +773,69 @@ exports.getMyOrders = async (req, res, next) => {
   }
 };
 
+function pickValidRiderLocation(...candidates) {
+  let best = null;
+  let bestTs = -1;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const lat = Number(candidate.lat);
+    const lng = Number(candidate.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    if (Math.abs(lat) <= 0.0001 && Math.abs(lng) <= 0.0001) continue;
+    const rawTs = candidate.updatedAt || candidate.lastUpdated;
+    const ts = rawTs ? new Date(rawTs).getTime() : 0;
+    const parsedTs = Number.isFinite(ts) ? ts : 0;
+    if (!best || parsedTs > bestTs) {
+      best = {
+        lat,
+        lng,
+        address: candidate.address || "",
+        updatedAt: rawTs || null,
+      };
+      bestTs = parsedTs;
+    }
+  }
+  return best;
+}
+
+async function resolveLiveRiderLocation(orderObj, rawRiderId) {
+  const isTerminal = ["pending", "delivered", "cancelled"].includes(orderObj.status);
+  const dbOrderLoc = orderObj.riderLocation || null;
+  const dbRiderLoc = orderObj.riderId?.currentLocation || null;
+
+  if (isTerminal || (!rawRiderId && !orderObj.orderId)) {
+    return pickValidRiderLocation(dbOrderLoc, dbRiderLoc);
+  }
+
+  const [cachedByOrderId, cachedByMongoId, cachedByRider] = await Promise.all([
+    getCachedOrderTracking(orderObj.orderId).catch(() => null),
+    orderObj._id && String(orderObj._id) !== String(orderObj.orderId)
+      ? getCachedOrderTracking(String(orderObj._id)).catch(() => null)
+      : Promise.resolve(null),
+    rawRiderId ? getCachedRiderPosition(String(rawRiderId)).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  let logisticsLoc = null;
+  if (!cachedByOrderId && !cachedByMongoId && !cachedByRider) {
+    logisticsLoc = await logisticsClient
+      .getOrderLiveTracking({
+        orderId: orderObj.orderId,
+        orderMongoId: String(orderObj._id),
+        riderId: rawRiderId,
+      })
+      .catch(() => null);
+  }
+
+  return pickValidRiderLocation(
+    cachedByOrderId,
+    cachedByMongoId,
+    cachedByRider,
+    logisticsLoc,
+    dbOrderLoc,
+    dbRiderLoc
+  );
+}
+
 async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = false, message = null } = {}) {
   const { orderId } = req.params;
   const restaurantPopulateFields = includeOpeningHours
@@ -839,14 +903,7 @@ async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = f
     orderObj.route = route;
   }
 
-  if (orderObj.riderLocation) {
-    orderObj.currentRiderLocation = {
-      lat: orderObj.riderLocation.lat,
-      lng: orderObj.riderLocation.lng,
-      address: orderObj.riderLocation.address,
-      updatedAt: orderObj.riderLocation.updatedAt,
-    };
-  }
+  orderObj.currentRiderLocation = await resolveLiveRiderLocation(orderObj, rawRiderId);
 
   const singleDeliveryReceiver =
     orderObj.deliveryAddress?.receiverName ||

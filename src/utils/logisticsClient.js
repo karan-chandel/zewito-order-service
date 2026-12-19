@@ -8,6 +8,48 @@ const { calculateDeliveryEarnings, calculateDistance } = require("./deliveryUtil
 /**
  * Universal HTTP POST helper using built-in Node fetch or http/https
  */
+const getJson = async (urlStr, headers = {}, timeoutMs = 1500) => {
+  if (typeof globalThis.fetch === "function") {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(urlStr, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      const data = await response.json().catch(() => null);
+      return { status: response.status, data };
+    } catch (err) {
+      clearTimeout(timeoutId);
+      throw err;
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(urlStr);
+    const transport = parsedUrl.protocol === "https:" ? https : http;
+    const req = transport.request(parsedUrl, { method: "GET", headers, timeout: timeoutMs }, (res) => {
+      let rawBody = "";
+      res.on("data", (chunk) => (rawBody += chunk));
+      res.on("end", () => {
+        try {
+          resolve({ status: res.statusCode, data: JSON.parse(rawBody) });
+        } catch {
+          resolve({ status: res.statusCode, data: null });
+        }
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error(`GET request to Logistics service timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", (err) => reject(err));
+    req.end();
+  });
+};
+
 const postJson = async (urlStr, payload, headers = {}, timeoutMs = 4000) => {
   if (typeof globalThis.fetch === "function") {
     const controller = new AbortController();
@@ -204,7 +246,55 @@ const forwardGeoping = async ({ riderId, lat, lng, address = "", orderId, riderN
   }
 };
 
+const isNonZeroCoord = (loc) => {
+  if (!loc) return false;
+  const lat = Number(loc.lat);
+  const lng = Number(loc.lng);
+  return Number.isFinite(lat) && Number.isFinite(lng) && (Math.abs(lat) > 0.0001 || Math.abs(lng) > 0.0001);
+};
+
+const getOrderLiveTracking = async ({ orderId, orderMongoId, riderId } = {}) => {
+  if (!LOGISTICS_SERVICE_URL) return null;
+  const baseUrl = LOGISTICS_SERVICE_URL.replace(/\/+$/, "");
+  const headers = {
+    "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
+  };
+
+  const urls = [];
+  if (orderId) urls.push(`${baseUrl}/api/v1/tracking/order/${encodeURIComponent(String(orderId))}`);
+  if (orderMongoId && String(orderMongoId) !== String(orderId)) {
+    urls.push(`${baseUrl}/api/v1/tracking/order/${encodeURIComponent(String(orderMongoId))}`);
+  }
+  if (riderId) urls.push(`${baseUrl}/api/v1/tracking/rider/${encodeURIComponent(String(riderId))}`);
+  if (urls.length === 0) return null;
+
+  const results = await Promise.allSettled(
+    urls.map((u) => getJson(u, headers, 1200))
+  );
+
+  let best = null;
+  let bestTs = -1;
+  for (const res of results) {
+    if (res.status !== "fulfilled") continue;
+    const payload = res.value?.data?.data;
+    if (res.value?.status === 200 && isNonZeroCoord(payload)) {
+      const ts = payload.updatedAt ? new Date(payload.updatedAt).getTime() : 0;
+      if (!best || ts > bestTs) {
+        best = {
+          lat: Number(payload.lat),
+          lng: Number(payload.lng),
+          address: payload.address || "",
+          updatedAt: payload.updatedAt || new Date().toISOString(),
+        };
+        bestTs = Number.isFinite(ts) ? ts : 0;
+      }
+    }
+  }
+  return best;
+};
+
 module.exports = {
   processOrderDeliveryPayout,
   forwardGeoping,
+  getOrderLiveTracking,
 };
