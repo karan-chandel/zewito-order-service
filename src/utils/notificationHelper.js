@@ -76,4 +76,23 @@ async function createRestaurantNotifications(restaurantId, notificationData) {
     }
 }
 
-module.exports = { createNotification, createRestaurantNotifications };
+async function createAdminNotifications(notificationData) {
+    try {
+        const admins = await Admin.find({ isActive: true }).select('_id');
+        const notifications = [];
+        for (const admin of admins) {
+            const notification = await createNotification({
+                userId: admin._id,
+                userModel: 'Admin',
+                ...notificationData
+            });
+            if (notification) notifications.push(notification);
+        }
+        return notifications;
+    } catch (error) {
+        console.error('Admin notifications error:', error);
+        return [];
+    }
+}
+
+module.exports = { createNotification, createRestaurantNotifications, createAdminNotifications };

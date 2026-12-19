@@ -29,10 +29,33 @@ function parseDeliveryMinutes(rawValue, fallback = 30) {
   return Math.min(300, Math.round(numeric));
 }
 
-function enrichOrderTiming(orderObj) {
+function enrichOrderTiming(orderObj, now = new Date()) {
   if (!orderObj) return orderObj;
-  orderObj.estimatedDeliveryMinutes = parseDeliveryMinutes(orderObj.estimatedDeliveryMinutes, 30);
+  const etaMinutes = parseDeliveryMinutes(orderObj.estimatedDeliveryMinutes, 30);
+  orderObj.estimatedDeliveryMinutes = etaMinutes;
   orderObj.orderConfirmedAt = orderObj.orderConfirmedAt || null;
+
+  const normalizedStatus = String(orderObj.status || "").toLowerCase();
+  const anchorRaw = orderObj.orderConfirmedAt || orderObj.createdAt;
+  const anchorDate = anchorRaw ? new Date(anchorRaw) : null;
+  const explicitDeadline = orderObj.estimatedDelivery ? new Date(orderObj.estimatedDelivery) : null;
+
+  let prepDeadlineAt = null;
+  if (explicitDeadline && !Number.isNaN(explicitDeadline.getTime())) {
+    prepDeadlineAt = explicitDeadline;
+  } else if (anchorDate && !Number.isNaN(anchorDate.getTime())) {
+    prepDeadlineAt = new Date(anchorDate.getTime() + etaMinutes * 60000);
+  }
+
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  const deadlineMs = prepDeadlineAt ? prepDeadlineAt.getTime() : null;
+  const isPreparingPhase = normalizedStatus === "confirmed" || normalizedStatus === "preparing";
+  const isPrepOverdue = Boolean(isPreparingPhase && deadlineMs !== null && nowMs > deadlineMs);
+  const prepOverdueMinutes = isPrepOverdue ? Math.max(1, Math.floor((nowMs - deadlineMs) / 60000)) : 0;
+
+  orderObj.prepDeadlineAt = prepDeadlineAt ? prepDeadlineAt.toISOString() : null;
+  orderObj.isPrepOverdue = isPrepOverdue;
+  orderObj.prepOverdueMinutes = prepOverdueMinutes;
   return orderObj;
 }
 

@@ -11,6 +11,12 @@ const jwt = require("jsonwebtoken");
 const { JWT_SECRET } = require("../config/config");
 const { PERMISSION_PRESETS } = require("../config/adminPermissions");
 const tokenHelper = require("../utils/tokenHelper");
+const { enrichOrderTiming } = require("../services/orderPricingService");
+const {
+  PENDING_REMINDER_MINUTES,
+  PREP_OVERDUE_GRACE_MINUTES,
+  buildPrepOverdueCondition,
+} = require("../services/orderLifecycleJob");
 
 // ✅ CONSTANTS FOR CONSISTENCY
 const TICKET_STATUS = {
@@ -469,6 +475,8 @@ exports.getDashboardStats = async (req, res, next) => {
       totalEarnings,
       activeAdmins,
       activeOrders,
+      delayedPreparingOrders,
+      stalePendingOrders,
       todaysOrders,
       todaysEarnings,
       totalTickets,
@@ -489,7 +497,31 @@ exports.getDashboardStats = async (req, res, next) => {
         { $group: { _id: null, total: { $sum: "$finalAmount" } } }
       ]),
       Admin.countDocuments({ isActive: true }),
-      Order.countDocuments({ status: { $in: ['pending', 'confirmed', 'preparing', 'ready', 'out_for_delivery'] } }),
+      Order.countDocuments({
+        status: {
+          $in: [
+            'pending',
+            'confirmed',
+            'preparing',
+            'ready_for_pickup',
+            'assigned_to_rider',
+            'picked_up',
+            'out_for_delivery',
+            'arrived_at_location'
+          ]
+        }
+      }),
+      Order.countDocuments({
+        status: { $in: ['confirmed', 'preparing'] },
+        ...buildPrepOverdueCondition(
+          new Date(Date.now() - PREP_OVERDUE_GRACE_MINUTES * 60000),
+          new Date(Date.now() - (30 + PREP_OVERDUE_GRACE_MINUTES) * 60000)
+        )
+      }),
+      Order.countDocuments({
+        status: 'pending',
+        createdAt: { $lte: new Date(Date.now() - PENDING_REMINDER_MINUTES * 60000) }
+      }),
       Order.countDocuments({
         createdAt: {
           $gte: new Date(new Date().setHours(0, 0, 0, 0))
@@ -525,6 +557,8 @@ exports.getDashboardStats = async (req, res, next) => {
           restaurants: totalRestaurants,
           orders: totalOrders,
           activeOrders: activeOrders,
+          delayedPreparingOrders,
+          stalePendingOrders,
           todaysOrders: todaysOrders,
           earnings: earnings,
           todaysEarnings: todaysEarningsTotal,
@@ -1283,32 +1317,59 @@ exports.getAllRiders = async (req, res, next) => {
 // ✅ GET ALL ORDERS
 exports.getAllOrders = async (req, res, next) => {
   try {
-    const { status, search, page = 1, limit = 10 } = req.query;
+    const { status, search, delayedOnly, page = 1, limit = 10 } = req.query;
 
-    let query = {};
-    if (status) query.status = status;
+    const conditions = [];
+    if (status) conditions.push({ status });
     if (search) {
-      query.$or = [
-        { orderId: { $regex: search, $options: 'i' } },
-        { 'customerDetails.name': { $regex: search, $options: 'i' } },
-        { 'restaurantDetails.name': { $regex: search, $options: 'i' } }
-      ];
+      conditions.push({
+        $or: [
+          { orderId: { $regex: search, $options: 'i' } },
+          { 'customerDetails.name': { $regex: search, $options: 'i' } },
+          { 'restaurantDetails.name': { $regex: search, $options: 'i' } }
+        ]
+      });
     }
+    if (String(delayedOnly).toLowerCase() === 'true') {
+      const nowMs = Date.now();
+      conditions.push({
+        $or: [
+          {
+            status: 'pending',
+            createdAt: { $lte: new Date(nowMs - PENDING_REMINDER_MINUTES * 60000) }
+          },
+          {
+            status: { $in: ['confirmed', 'preparing'] },
+            ...buildPrepOverdueCondition(
+              new Date(nowMs - PREP_OVERDUE_GRACE_MINUTES * 60000),
+              new Date(nowMs - (30 + PREP_OVERDUE_GRACE_MINUTES) * 60000)
+            )
+          }
+        ]
+      });
+    }
+
+    const query = conditions.length > 0 ? { $and: conditions } : {};
 
     const orders = await Order.find(query)
       .populate("customerId", "name phone")
       .populate("restaurantId", "name")
       .populate("riderId", "name phone")
-      .select("orderId customerId restaurantId riderId totalAmount status paymentStatus createdAt")
+      .select("orderId customerId restaurantId riderId totalAmount finalAmount status paymentStatus estimatedDelivery estimatedDeliveryMinutes orderConfirmedAt prepOverdueNotifiedAt createdAt")
       .sort({ createdAt: -1 })
       .limit(limit * 1)
       .skip((page - 1) * limit);
+
+    const enrichedOrders = orders.map((order) => {
+      const obj = order.toObject ? order.toObject() : { ...order };
+      return enrichOrderTiming(obj);
+    });
 
     const total = await Order.countDocuments(query);
 
     res.json({
       success: true,
-      orders,
+      orders: enrichedOrders,
       totalPages: Math.ceil(total / limit),
       currentPage: parseInt(page),
       total

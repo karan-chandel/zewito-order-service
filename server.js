@@ -8,6 +8,10 @@ const { createServer } = require("http");
 require("dotenv").config();
 const app = require("./app");
 const { PORT, ORDER_DB_URI, MDB_URI, API_VERSION } = require("./src/config/config");
+const {
+  startOrderLifecycleScheduler,
+  stopOrderLifecycleScheduler,
+} = require("./src/services/orderLifecycleJob");
 
 const dbConnectionString =
   process.env.ORDER_DB_URI ||
@@ -55,6 +59,19 @@ async function main() {
       console.log(`📋 Health Check : http://localhost:${PORT}/health`);
       console.log("==================================================");
     });
+
+    // Start order SLA & stale-order lifecycle monitor (60s sweep)
+    startOrderLifecycleScheduler(io, 60000);
+
+    const shutdown = (signal) => {
+      console.log(`🛑 Received ${signal}. Shutting down zewito-order-service...`);
+      stopOrderLifecycleScheduler();
+      server.close(() => {
+        mongoose.connection.close(false).then(() => process.exit(0));
+      });
+    };
+    process.once("SIGINT", () => shutdown("SIGINT"));
+    process.once("SIGTERM", () => shutdown("SIGTERM"));
 
   } catch (err) {
     console.error("❌ Startup Error in zewito-order-service:", err.message);

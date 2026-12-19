@@ -182,6 +182,8 @@ const orderSchema = new mongoose.Schema({
   estimatedDelivery: Date,
   estimatedDeliveryMinutes: { type: Number, default: 30 },
   orderConfirmedAt: { type: Date, default: null },
+  pendingReminderNotifiedAt: { type: Date, default: null },
+  prepOverdueNotifiedAt: { type: Date, default: null },
   deliveredAt: Date,
   cancelledAt: Date,
 
@@ -236,6 +238,7 @@ orderSchema.pre('save', function (next) {
 // Index for delivery and order history queries
 orderSchema.index({ status: 1 });
 orderSchema.index({ status: 1, createdAt: -1 });
+orderSchema.index({ status: 1, estimatedDelivery: 1 });
 orderSchema.index({ riderId: 1, status: 1 });
 orderSchema.index({ customerId: 1, createdAt: -1 });
 orderSchema.index({ customerId: 1, restaurantId: 1, status: 1 });

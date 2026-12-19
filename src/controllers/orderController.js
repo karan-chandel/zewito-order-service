@@ -1063,6 +1063,9 @@ exports.updateOrderStatus = async (req, res, next) => {
       const countdownAnchor = order.orderConfirmedAt || order.createdAt || new Date();
       const etaMins = parseDeliveryMinutes(order.estimatedDeliveryMinutes, 30);
       order.estimatedDelivery = new Date(countdownAnchor.getTime() + etaMins * 60000);
+      if (parsedEtaMinutes !== null) {
+        order.prepOverdueNotifiedAt = null;
+      }
     }
 
     if (status === 'ready_for_pickup') {
