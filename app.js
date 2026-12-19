@@ -71,6 +71,13 @@ app.use("/api", globalApiLimiter);
 
 // Health check & API info
 app.get('/', (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.json({
+      service: "zewito-order-service",
+      status: "active",
+      timestamp: new Date().toISOString(),
+    });
+  }
   res.json({
     service: 'Zewito Core Order, Dispatch & Realtime Service (zewito-order-service)',
     version: API_VERSION,
@@ -109,6 +116,9 @@ app.get('/health', (req, res) => {
 });
 
 app.get('/test-socket', (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(404).json({ success: false, error: "Not found" });
+  }
   const io = req.app.get("io");
   res.json({
     ioExists: !!io,

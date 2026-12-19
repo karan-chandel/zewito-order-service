@@ -8,6 +8,9 @@ const MenuItem = require("../models/MenuItem");
 const Coupon = require("../models/Coupon");
 const Order = require("../models/Order");
 
+const getInternalSecretHeaders = () =>
+  INTERNAL_SERVICE_SECRET ? { "X-Internal-Secret": INTERNAL_SERVICE_SECRET } : {};
+
 /**
  * Universal HTTP POST helper using built-in Node modules or fetch
  * Zero external dependencies, with strict configurable timeout
@@ -140,9 +143,7 @@ const localValidateCart = async ({ restaurantId, items, couponCode, userId = nul
     try {
       const targetUrl = `${CATALOG_SERVICE_URL.replace(/\/+$/, "")}/internal/v1/restaurant/${encodeURIComponent(String(restaurantId))}`;
       const res = await fetch(targetUrl, {
-        headers: {
-          "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
-        },
+        headers: getInternalSecretHeaders(),
         signal: AbortSignal.timeout(4000),
       });
       if (res.ok) {
@@ -529,9 +530,7 @@ const validateCart = async ({ restaurantId, items, couponCode, userId = null, co
         userId,
         couponOptOut,
       },
-      {
-        "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
-      },
+      getInternalSecretHeaders(),
       25000 // 25s timeout to comfortably absorb Render cold starts
     );
 
@@ -572,9 +571,7 @@ const getRestaurantByOwnerId = async (ownerId, phone, name) => {
     const timeoutId = setTimeout(() => controller.abort(), 5000);
     const response = await fetch(targetUrl, {
       method: "GET",
-      headers: {
-        "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
-      },
+      headers: getInternalSecretHeaders(),
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
@@ -609,9 +606,7 @@ const syncRestaurantReview = async (restaurantId, reviewPayload) => {
     const { status, data } = await postJson(
       targetUrl,
       reviewPayload,
-      {
-        "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
-      },
+      getInternalSecretHeaders(),
       5000
     );
     return status >= 200 && status < 300 ? data : null;
@@ -632,9 +627,7 @@ const getUserCart = async (userId) => {
     const timeoutId = setTimeout(() => controller.abort(), 6000);
     const response = await fetch(targetUrl, {
       method: "GET",
-      headers: {
-        "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
-      },
+      headers: getInternalSecretHeaders(),
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
@@ -660,7 +653,7 @@ const clearUserCart = async (userId, expectedUpdatedAt) => {
       method: "DELETE",
       headers: {
         "Content-Type": "application/json",
-        "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
+        ...getInternalSecretHeaders(),
       },
       body: expectedUpdatedAt ? JSON.stringify({ expectedUpdatedAt }) : undefined,
       signal: controller.signal,

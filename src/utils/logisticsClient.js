@@ -5,6 +5,9 @@ const { URL } = require("url");
 const { LOGISTICS_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require("../config/config");
 const { calculateDeliveryEarnings, calculateDistance } = require("./deliveryUtils");
 
+const getInternalSecretHeaders = () =>
+  INTERNAL_SERVICE_SECRET ? { "X-Internal-Secret": INTERNAL_SERVICE_SECRET } : {};
+
 /**
  * Universal HTTP POST helper using built-in Node fetch or http/https
  */
@@ -234,9 +237,7 @@ const forwardGeoping = async ({ riderId, lat, lng, address = "", orderId, riderN
         riderName,
         status,
       },
-      {
-        "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
-      },
+      getInternalSecretHeaders(),
       2500
     );
     return httpStatus >= 200 && httpStatus < 300 ? data : null;
@@ -256,9 +257,7 @@ const isNonZeroCoord = (loc) => {
 const getOrderLiveTracking = async ({ orderId, orderMongoId, riderId } = {}) => {
   if (!LOGISTICS_SERVICE_URL) return null;
   const baseUrl = LOGISTICS_SERVICE_URL.replace(/\/+$/, "");
-  const headers = {
-    "X-Internal-Secret": INTERNAL_SERVICE_SECRET || "d778a0a96422d9c1203f62e9753cbbb2fb9b175e41295e5a1d02ed0224152595",
-  };
+  const headers = getInternalSecretHeaders();
 
   const urls = [];
   if (orderId) urls.push(`${baseUrl}/api/v1/tracking/order/${encodeURIComponent(String(orderId))}`);

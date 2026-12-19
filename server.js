@@ -13,8 +13,12 @@ const dbConnectionString =
   process.env.ORDER_DB_URI ||
   ORDER_DB_URI ||
   process.env.MDB_URI ||
-  MDB_URI ||
-  "mongodb+srv://karan_db_user:m14pVH3e96sn7PhG@zewito-cluster.zmmfnld.mongodb.net/zewito-core-db?retryWrites=true&w=majority&appName=Zewito-Cluster";
+  MDB_URI;
+
+if (!dbConnectionString) {
+  console.error("❌ Missing ORDER_DB_URI / MDB_URI environment variable.");
+  process.exit(1);
+}
 
 async function main() {
   try {
