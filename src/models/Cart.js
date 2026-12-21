@@ -82,7 +82,31 @@ const cartSchema = new mongoose.Schema({
     nudge: { type: mongoose.Schema.Types.Mixed, default: null },
     upsellNudge: { type: mongoose.Schema.Types.Mixed, default: null }
   },
+  deliveryFee: {
+    type: Number,
+    default: 0
+  },
+  baseDeliveryFee: {
+    type: Number,
+    default: 0
+  },
+  deliverySubsidyAmount: {
+    type: Number,
+    default: 0
+  },
+  deliverySubsidyBearer: {
+    type: String,
+    default: 'NONE'
+  },
   tax: {
+    type: Number,
+    default: 0
+  },
+  rawTotal: {
+    type: Number,
+    default: 0
+  },
+  roundOff: {
     type: Number,
     default: 0
   },

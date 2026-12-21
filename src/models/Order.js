@@ -32,6 +32,10 @@ const orderSchema = new mongoose.Schema({
     actualDeliveryTime: Date,
     deliveryFee: { type: Number, default: 0 },
     riderEarnings: { type: Number, default: 0 },
+    payoutSource: { type: String, default: null },
+    codCollectedAmount: { type: Number, default: 0 },
+    codCollectedAt: { type: Date, default: null },
+    codLedgerSynced: { type: Boolean, default: false },
     distance: Number, // in km
     trackingUrl: String,
     pickupOtp: { type: String, select: false },
@@ -79,7 +83,22 @@ const orderSchema = new mongoose.Schema({
 
   subtotal: { type: Number, required: true },
   deliveryFee: { type: Number, default: 0 },
+  taxableAmount: { type: Number, default: 0 },
+  taxRate: { type: Number, default: 5 },
   tax: { type: Number, default: 0 },
+  rawTotal: { type: Number, default: 0 },
+  roundOff: { type: Number, default: 0 },
+  deliveryPricing: {
+    pricingMode: { type: String, enum: ["DISTANCE_SLAB", "FLAT"], default: "DISTANCE_SLAB" },
+    distanceKm: { type: Number, default: null },
+    baseDeliveryFee: { type: Number, default: 0 },
+    customerDeliveryFee: { type: Number, default: 0 },
+    actualDeliveryCost: { type: Number, default: 0 },
+    subsidyAmount: { type: Number, default: 0 },
+    subsidyBearer: { type: String, enum: ["NONE", "PLATFORM", "RESTAURANT"], default: "NONE" },
+    freeDeliveryThreshold: { type: Number, default: null },
+    freeDeliveryApplied: { type: Boolean, default: false },
+  },
    coupon: {
     couponId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon' },
     code: String,

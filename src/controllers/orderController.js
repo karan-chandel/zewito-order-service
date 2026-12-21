@@ -30,6 +30,11 @@ const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliv
 const { ensureOrderPickupOtp, stripPickupOtp } = require('../utils/pickupOtp');
 const { AUTH_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require('../config/config');
 const {
+  isValidCoord,
+  calculateHaversineKm,
+  resolveRestaurantCoordinates,
+} = require('../utils/deliveryFeePolicy');
+const {
   calculateDeliveryProgress,
   parseDeliveryMinutes,
   enrichOrderTiming,
@@ -181,6 +186,18 @@ exports.createOrder = async (req, res, next) => {
     }
 
     // ── 1. Authoritative Validation via Catalog Microservice ───────────────────
+    const rawCustLatPre =
+      deliveryAddress.coordinates?.lat ??
+      deliveryAddress.coordinates?.latitude ??
+      deliveryAddress.latitude;
+    const rawCustLngPre =
+      deliveryAddress.coordinates?.lng ??
+      deliveryAddress.coordinates?.longitude ??
+      deliveryAddress.longitude;
+    const deliveryLocationPre = isValidCoord(rawCustLatPre, rawCustLngPre)
+      ? { lat: Number(rawCustLatPre), lng: Number(rawCustLngPre) }
+      : null;
+
     const isManualCartCoupon = Boolean(
       sameRestaurantCart?.coupon?.code && sameRestaurantCart?.coupon?.isAutoApplied === false
     );
@@ -194,6 +211,7 @@ exports.createOrder = async (req, res, next) => {
       couponCode,
       userId: req.user._id,
       couponOptOut: Boolean(sameRestaurantCart?.couponOptOut && !req.body.couponCode),
+      deliveryLocation: deliveryLocationPre,
     });
 
     if (!validationResult || !validationResult.isValid) {
@@ -214,12 +232,35 @@ exports.createOrder = async (req, res, next) => {
       restaurantSnapshot,
     } = validationResult;
 
+    const restCoordsForOrder = resolveRestaurantCoordinates(restaurantSnapshot);
+    const initialDistanceKm =
+      restCoordsForOrder && deliveryLocationPre
+        ? calculateHaversineKm(
+            restCoordsForOrder.lat,
+            restCoordsForOrder.lng,
+            deliveryLocationPre.lat,
+            deliveryLocationPre.lng
+          )
+        : restaurantSnapshot.distanceKm ?? null;
+
     // ── 2. Build Order Items & Totals via OrderPricingService ────────────────
     const orderItems = buildOrderItems(verifiedItems, freebieItem);
-    const { deliveryFee, discount, tax, finalAmount } = calculateOrderTotals({
+    const {
+      deliveryFee,
+      discount,
+      taxableAmount,
+      taxRate,
+      tax,
+      rawTotal,
+      roundOff,
+      finalAmount,
+      estimatedRiderEarnings,
+      deliveryPricing,
+    } = calculateOrderTotals({
       subtotal,
       discountApplied,
       restaurantSnapshot,
+      distanceKm: initialDistanceKm,
     });
 
     // ── 3. Atomic Offer-Guard Lock + Coupon Claim + Immutable Order Persistence ─
@@ -380,8 +421,19 @@ exports.createOrder = async (req, res, next) => {
           items: orderItems,
           subtotal,
           deliveryFee,
+          taxableAmount,
+          taxRate,
           tax,
+          rawTotal,
+          roundOff,
           finalAmount,
+          deliveryPricing,
+          deliveryInfo: {
+            deliveryFee,
+            riderEarnings: estimatedRiderEarnings,
+            distance: initialDistanceKm,
+            pickupOtpVerified: false,
+          },
           coupon: appliedCoupon,
           appliedOfferId,
           offerSnapshot,
@@ -569,11 +621,16 @@ exports.createOrder = async (req, res, next) => {
       summary: {
         subtotal,
         deliveryFee,
+        taxableAmount,
+        taxRate,
         tax,
+        rawTotal,
+        roundOff,
         couponDiscount: discount || 0,
         freebieItem: freebieItem || null,
         offerSnapshot: offerSnapshot || null,
         finalAmount,
+        deliveryPricing,
         estimatedDelivery,
         estimatedDeliveryMinutes: orderData.estimatedDeliveryMinutes,
         orderConfirmedAt: orderData.orderConfirmedAt,
@@ -1108,9 +1165,30 @@ exports.updateOrderStatus = async (req, res, next) => {
       releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
     }
 
-    // 🛵 Sync rider status when order reaches terminal state (delivered or cancelled)
+    // 🛵 Sync rider status & payout when order reaches terminal state (delivered or cancelled)
     if (order.riderId && (status === 'delivered' || status === 'cancelled')) {
       const riderMongoId = (order.riderId?._id || order.riderId);
+      let creditedEarnings = 0;
+
+      if (statusChanged && status === 'delivered') {
+        const payoutResult = await logisticsClient.processOrderDeliveryPayout(order, { _id: riderMongoId });
+        creditedEarnings = Number(payoutResult?.totalPayout || 0);
+        const isCodOrder = ['cod', 'cash_on_delivery'].includes(String(order.paymentMethod || '').toLowerCase());
+        await Order.findByIdAndUpdate(order._id, {
+          $set: {
+            'deliveryInfo.riderEarnings': creditedEarnings,
+            'deliveryInfo.payoutSource': payoutResult?.source || 'zewito-logistics-service',
+            ...(isCodOrder
+              ? {
+                  'deliveryInfo.codCollectedAmount': payoutResult?.codCollectedAmount || Number(order.finalAmount || 0),
+                  'deliveryInfo.codCollectedAt': new Date(),
+                  'deliveryInfo.codLedgerSynced': Boolean(payoutResult?.codLedgerSynced),
+                }
+              : {}),
+          },
+        }).catch(() => {});
+      }
+
       await Promise.all([
         Rider.findByIdAndUpdate(riderMongoId, {
           $set: { isAvailable: true, currentOrder: null },
@@ -1119,7 +1197,14 @@ exports.updateOrderStatus = async (req, res, next) => {
                 $inc: {
                   totalDeliveries: 1,
                   completedDeliveries: status === 'delivered' ? 1 : 0,
-                  cancelledDeliveries: status === 'cancelled' ? 1 : 0
+                  cancelledDeliveries: status === 'cancelled' ? 1 : 0,
+                  ...(status === 'delivered' && creditedEarnings > 0
+                    ? {
+                        'earnings.total': creditedEarnings,
+                        'earnings.weekly': creditedEarnings,
+                        'earnings.monthly': creditedEarnings,
+                      }
+                    : {}),
                 }
               }
             : {})
@@ -1132,6 +1217,7 @@ exports.updateOrderStatus = async (req, res, next) => {
                 incrementTotalDeliveries: 1,
                 incrementCompletedDeliveries: status === 'delivered' ? 1 : 0,
                 incrementCancelledDeliveries: status === 'cancelled' ? 1 : 0,
+                ...(status === 'delivered' && creditedEarnings > 0 ? { addEarnings: creditedEarnings } : {}),
               }
             : {}),
         }).catch(() => {}),

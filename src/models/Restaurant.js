@@ -91,9 +91,27 @@ rating: {
     type: Number,
     default: 0
   },
+  deliveryPricingMode: {
+    type: String,
+    enum: ["DISTANCE_SLAB", "FLAT"],
+    default: "DISTANCE_SLAB"
+  },
   deliveryFee: {
     type: Number,
     default: 0
+  },
+  minOrderForFreeDelivery: {
+    type: Number,
+    default: null
+  },
+  freeDeliveryEnabled: {
+    type: Boolean,
+    default: true
+  },
+  deliverySubsidyBearer: {
+    type: String,
+    enum: ["PLATFORM", "RESTAURANT"],
+    default: "PLATFORM"
   },
   taxRate: {
     type: Number,

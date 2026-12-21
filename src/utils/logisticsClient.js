@@ -122,20 +122,48 @@ const postJson = async (urlStr, payload, headers = {}, timeoutMs = 4000) => {
  *
  * 🛡️ Resilient Microservice Client:
  * 1. Calls zewito-logistics-service (/api/v1/payout/calculate)
- * 2. Credits Rider's PartnerWallet on dedicated zewito-logistics DB
- * 3. Records immutable double-entry ledger in WalletTransaction
- * 4. Graceful Fallback: If Logistics service is offline/asleep, uses local official slabs
+const resolveValidCoordPair = (lat, lng) => {
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
+  if (Math.abs(nLat) <= 0.0001 && Math.abs(nLng) <= 0.0001) return null;
+  return { lat: nLat, lng: nLng };
+};
+
+const extractOrderCoordinates = (order) => {
+  const restCoords =
+    resolveValidCoordPair(order?.restaurantId?.coordinates?.lat, order?.restaurantId?.coordinates?.lng) ||
+    resolveValidCoordPair(
+      order?.restaurantId?.address?.geolocation?.latitude,
+      order?.restaurantId?.address?.geolocation?.longitude
+    ) ||
+    resolveValidCoordPair(order?.route?.restaurantLocation?.lat, order?.route?.restaurantLocation?.lng);
+
+  const custCoords =
+    resolveValidCoordPair(order?.deliveryAddress?.coordinates?.lat, order?.deliveryAddress?.coordinates?.lng) ||
+    resolveValidCoordPair(order?.deliveryAddress?.latitude, order?.deliveryAddress?.longitude) ||
+    resolveValidCoordPair(order?.route?.customerLocation?.lat, order?.route?.customerLocation?.lng);
+
+  return { restCoords, custCoords };
+};
+
+const isCodMethod = (method) =>
+  ["cod", "cash_on_delivery"].includes(String(method || "").trim().toLowerCase());
+
+/**
+ * Credits Delivery Partner Payout & (for COD) isolated COD cash-in-hand ledger via Logistics service
  */
 const processOrderDeliveryPayout = async (order, rider) => {
+  const { restCoords, custCoords } = extractOrderCoordinates(order);
   try {
-    // 1. Calculate aerial delivery distance
+    // 1. Resolve aerial delivery distance using canonical Order coordinate shapes
     let distanceKm = parseFloat(order.deliveryInfo?.distance);
-    if (!distanceKm || isNaN(distanceKm)) {
-      const restLat = order.restaurantId?.address?.geolocation?.latitude || 28.6139;
-      const restLng = order.restaurantId?.address?.geolocation?.longitude || 77.2090;
-      const custLat = order.deliveryAddress?.latitude || 28.6200;
-      const custLng = order.deliveryAddress?.longitude || 77.2150;
-      distanceKm = calculateDistance(restLat, restLng, custLat, custLng);
+    if (!Number.isFinite(distanceKm) || distanceKm <= 0) {
+      if (restCoords && custCoords) {
+        distanceKm = calculateDistance(restCoords.lat, restCoords.lng, custCoords.lat, custCoords.lng);
+      } else {
+        distanceKm = 2.0; // Safe operational default when coordinates were missing at order creation
+      }
     }
 
     // 2. Calculate waiting minutes at restaurant
@@ -154,22 +182,26 @@ const processOrderDeliveryPayout = async (order, rider) => {
       .update("zewito-inter-service-comm")
       .digest("hex");
 
+    const codCollectedAmount = isCodMethod(order.paymentMethod)
+      ? Math.round((Number(order.finalAmount || 0)) * 100) / 100
+      : 0;
+
     const payload = {
       orderId: order.orderId || String(order._id),
-      partnerId: String(rider._id),
+      partnerId: String(rider._id || rider),
       distanceKm: parseFloat(distanceKm.toFixed(2)),
       waitingMinutes,
       demandCondition: "NORMAL",
       customerTip: parseFloat(order.tip || 0),
       orderIncentive: 0,
-      pickupLocation: {
-        latitude: order.restaurantId?.address?.geolocation?.latitude,
-        longitude: order.restaurantId?.address?.geolocation?.longitude,
-      },
-      deliveryLocation: {
-        latitude: order.deliveryAddress?.latitude,
-        longitude: order.deliveryAddress?.longitude,
-      },
+      paymentMethod: order.paymentMethod || null,
+      codCollectedAmount,
+      pickupLocation: restCoords
+        ? { latitude: restCoords.lat, longitude: restCoords.lng }
+        : undefined,
+      deliveryLocation: custCoords
+        ? { latitude: custCoords.lat, longitude: custCoords.lng }
+        : undefined,
     };
 
     const targetUrl = `${LOGISTICS_SERVICE_URL.replace(/\/$/, "")}/api/v1/payout/calculate`;
@@ -191,10 +223,12 @@ const processOrderDeliveryPayout = async (order, rider) => {
       const resolvedTotalPayout = Number(
         payoutData.total_payout ?? payoutData.totalPayout ?? 0
       );
-      console.log(`✅ [LogisticsClient] Payout calculated & wallet credited: ₹${resolvedTotalPayout} for Rider ${rider._id}`);
+      console.log(`✅ [LogisticsClient] Payout calculated & wallet credited: ₹${resolvedTotalPayout} for Rider ${rider._id || rider}`);
       return {
         success: true,
         totalPayout: resolvedTotalPayout,
+        codCollectedAmount: Number(payoutData.cod_collected_amount ?? codCollectedAmount),
+        codLedgerSynced: Boolean(payoutData.cod_ledger_id || response.data.codLedger),
         payoutBreakdown: payoutData,
         source: "zewito-logistics-service",
       };
@@ -206,12 +240,19 @@ const processOrderDeliveryPayout = async (order, rider) => {
     console.warn(`⚠️ [LogisticsClient] Microservice call failed (${err.message}). Using resilient local payout engine...`);
 
     // Resilient Fallback to local official slabs (Never crash order delivery flow!)
-    const distanceKm = isNaN(order.deliveryInfo?.distance) ? 3 : order.deliveryInfo?.distance || 3;
-    const fallbackEarnings = calculateDeliveryEarnings(distanceKm, order.finalAmount);
+    let fallbackDist = parseFloat(order.deliveryInfo?.distance);
+    if (!Number.isFinite(fallbackDist) || fallbackDist <= 0) {
+      fallbackDist = restCoords && custCoords
+        ? calculateDistance(restCoords.lat, restCoords.lng, custCoords.lat, custCoords.lng)
+        : 2.0;
+    }
+    const fallbackEarnings = calculateDeliveryEarnings(fallbackDist, order.finalAmount);
 
     return {
       success: true,
       totalPayout: fallbackEarnings,
+      codCollectedAmount: isCodMethod(order.paymentMethod) ? Number(order.finalAmount || 0) : 0,
+      codLedgerSynced: false,
       payoutBreakdown: {
         totalPayout: fallbackEarnings,
         baseFare: 25,

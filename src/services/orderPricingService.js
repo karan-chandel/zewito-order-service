@@ -1,6 +1,10 @@
 const Coupon = require("../models/Coupon");
-
-const roundCurrency = (v) => Math.round((Number(v) || 0) * 100) / 100;
+const { calculateDeliveryEarnings } = require("../utils/deliveryUtils");
+const {
+  round2: roundCurrency,
+  computeCustomerDeliveryFee,
+  calculateRoundedBillTotals,
+} = require("../utils/deliveryFeePolicy");
 
 function calculateDeliveryProgress(status) {
   const progressMap = {
@@ -140,18 +144,53 @@ function buildOrderItems(verifiedItems = [], freebieItem = null) {
   return orderItems;
 }
 
-function calculateOrderTotals({ subtotal, discountApplied, restaurantSnapshot }) {
-  const deliveryFee = roundCurrency(restaurantSnapshot.deliveryFee || 0);
-  const discount = roundCurrency(Math.min(subtotal, Math.max(0, discountApplied || 0)));
-  const taxableAmount = roundCurrency(Math.max(0, subtotal - discount));
+function calculateOrderTotals({ subtotal, discountApplied, restaurantSnapshot = {}, distanceKm = null }) {
+  const effectiveDistance =
+    distanceKm !== undefined && distanceKm !== null
+      ? Number(distanceKm)
+      : restaurantSnapshot.distanceKm !== undefined && restaurantSnapshot.distanceKm !== null
+        ? Number(restaurantSnapshot.distanceKm)
+        : null;
+
+  const deliveryPricing = computeCustomerDeliveryFee({
+    subtotal,
+    distanceKm: effectiveDistance,
+    restaurant: restaurantSnapshot,
+  });
+
   const taxRate =
     restaurantSnapshot.taxRate !== undefined && restaurantSnapshot.taxRate !== null
       ? Number(restaurantSnapshot.taxRate)
       : 5;
-  const tax = roundCurrency((taxableAmount * taxRate) / 100);
-  const finalAmount = roundCurrency(Math.max(0, taxableAmount + deliveryFee + tax));
 
-  return { deliveryFee, discount, taxableAmount, taxRate, tax, finalAmount };
+  const billTotals = calculateRoundedBillTotals({
+    subtotal,
+    discountApplied,
+    customerDeliveryFee: deliveryPricing.customerDeliveryFee,
+    taxRate,
+  });
+
+  const payoutDistanceKm =
+    effectiveDistance !== null && Number.isFinite(effectiveDistance) && effectiveDistance > 0
+      ? effectiveDistance
+      : 2.0;
+  const estimatedRiderEarnings = calculateDeliveryEarnings(payoutDistanceKm, billTotals.finalAmount);
+
+  return {
+    deliveryFee: billTotals.deliveryFee,
+    discount: billTotals.discount,
+    taxableAmount: billTotals.taxableAmount,
+    taxRate: billTotals.taxRate,
+    tax: billTotals.tax,
+    rawTotal: billTotals.rawTotal,
+    roundOff: billTotals.roundOff,
+    finalAmount: billTotals.finalAmount,
+    estimatedRiderEarnings,
+    deliveryPricing: {
+      ...deliveryPricing,
+      actualDeliveryCost: estimatedRiderEarnings,
+    },
+  };
 }
 
 async function claimCouponAndBuildOfferSnapshot({ couponSnapshot, discount }) {

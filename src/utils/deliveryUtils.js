@@ -33,9 +33,20 @@ function getDistanceBaseFare(distanceKm) {
   return 85 + extraKm * 9;
 }
 
-// Peak hour incentive: 12-2 PM (+₹5), 7-10 PM (+₹10)
+// Peak hour incentive in Asia/Kolkata: 12-2 PM (+₹5), 7-10 PM (+₹10)
 function getPeakHourBonus(date = new Date()) {
-  const hour = new Date(date).getHours();
+  const targetDate = new Date(date);
+  let hour;
+  try {
+    const istHourStr = new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "numeric",
+      hour12: false,
+    }).format(targetDate);
+    hour = parseInt(istHourStr, 10) % 24;
+  } catch (_) {
+    hour = targetDate.getHours();
+  }
   if (hour >= 12 && hour < 14) return 5;
   if (hour >= 19 && hour < 22) return 10;
   return 0;

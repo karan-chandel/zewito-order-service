@@ -7,6 +7,13 @@ const Restaurant = require("../models/Restaurant");
 const MenuItem = require("../models/MenuItem");
 const Coupon = require("../models/Coupon");
 const Order = require("../models/Order");
+const {
+  round2: roundCurrency,
+  calculateHaversineKm,
+  resolveRestaurantCoordinates,
+  computeCustomerDeliveryFee,
+  calculateRoundedBillTotals,
+} = require("./deliveryFeePolicy");
 
 const getInternalSecretHeaders = () =>
   INTERNAL_SERVICE_SECRET ? { "X-Internal-Secret": INTERNAL_SERVICE_SECRET } : {};
@@ -85,7 +92,14 @@ const postJson = async (urlStr, payload, headers = {}, timeoutMs = 25000) => {
  * Used if Catalog Service is offline, restarting, or unreachable.
  * Mirrors the authoritative logic of Catalog Microservice.
  */
-const localValidateCart = async ({ restaurantId, items, couponCode, userId = null, couponOptOut = false }) => {
+const localValidateCart = async ({
+  restaurantId,
+  items,
+  couponCode,
+  userId = null,
+  couponOptOut = false,
+  deliveryLocation = null,
+}) => {
   console.warn("⚠️ [CatalogClient] Using LOCAL DB fallback for cart validation");
 
   if (!restaurantId || !mongoose.Types.ObjectId.isValid(String(restaurantId))) {
@@ -253,6 +267,13 @@ const localValidateCart = async ({ restaurantId, items, couponCode, userId = nul
       if (dbVariant) {
         unitPrice = dbVariant.price;
         variantSnapshot = { name: dbVariant.name, price: dbVariant.price };
+      } else {
+        return {
+          success: true,
+          isValid: false,
+          reason: "VARIANT_NOT_FOUND",
+          message: `Selected variant is not available for "${menuItem.name}"`,
+        };
       }
     }
 
@@ -260,14 +281,24 @@ const localValidateCart = async ({ restaurantId, items, couponCode, userId = nul
     const addonNames = item.addonNames || (Array.isArray(item.addons) ? item.addons.map(a => typeof a === "string" ? a : a.name) : []);
     if (addonNames && addonNames.length) {
       for (const addonName of addonNames) {
+        let found = null;
         for (const group of menuItem.addonGroups || []) {
-          const found = group.items?.find((i) => i.name === addonName);
-          if (found) {
-            unitPrice += found.price;
-            modifierSnapshots.push({ name: found.name, price: found.price });
+          const match = group.items?.find((i) => i.name === addonName);
+          if (match) {
+            found = match;
             break;
           }
         }
+        if (!found) {
+          return {
+            success: true,
+            isValid: false,
+            reason: "ADDON_NOT_FOUND",
+            message: `Selected addon "${addonName}" is not available for "${menuItem.name}"`,
+          };
+        }
+        unitPrice += found.price;
+        modifierSnapshots.push({ name: found.name, price: found.price });
       }
     }
 
@@ -308,7 +339,6 @@ const localValidateCart = async ({ restaurantId, items, couponCode, userId = nul
   let freebieItem = null;
   let couponSnapshot = null;
 
-  const roundCurrency = (v) => Math.round((Number(v) || 0) * 100) / 100;
   const now = new Date();
   const normalizedCode = couponCode ? String(couponCode).trim().toUpperCase() : null;
 
@@ -475,24 +505,54 @@ const localValidateCart = async ({ restaurantId, items, couponCode, userId = nul
     };
   }
 
+  const restCoords = resolveRestaurantCoordinates(restaurant);
+  const distanceKm =
+    restCoords && deliveryLocation
+      ? calculateHaversineKm(restCoords.lat, restCoords.lng, deliveryLocation.lat, deliveryLocation.lng)
+      : null;
+  const deliveryPricing = computeCustomerDeliveryFee({
+    subtotal: roundCurrency(subtotal),
+    distanceKm,
+    restaurant,
+  });
+  const pricingSummary = calculateRoundedBillTotals({
+    subtotal: roundCurrency(subtotal),
+    discountApplied: roundCurrency(discountApplied),
+    customerDeliveryFee: deliveryPricing.customerDeliveryFee,
+    taxRate: restaurant.taxRate !== undefined ? Number(restaurant.taxRate) : 5,
+  });
+
   const restaurantSnapshot = {
     restaurantId: restaurant._id,
     nameSnapshot: restaurant.name,
-    deliveryFee: restaurant.deliveryFee || 0,
+    deliveryPricingMode: restaurant.deliveryPricingMode || "DISTANCE_SLAB",
+    deliveryFee: deliveryPricing.customerDeliveryFee,
+    baseDeliveryFee: deliveryPricing.baseDeliveryFee,
+    deliverySubsidyAmount: deliveryPricing.subsidyAmount,
+    deliverySubsidyBearer: deliveryPricing.subsidyBearer,
+    minOrderForFreeDelivery: deliveryPricing.freeDeliveryThreshold,
+    freeDeliveryEnabled: restaurant.freeDeliveryEnabled !== false,
+    freeDeliveryApplied: deliveryPricing.freeDeliveryApplied,
+    distanceKm: deliveryPricing.distanceKm,
     taxRate: restaurant.taxRate !== undefined ? restaurant.taxRate : 5,
     minOrderAmount: restaurant.minOrderAmount || 0,
     deliveryTime: restaurant.deliveryTime || 30,
     address: restaurant.address,
     contact: restaurant.contact,
+    coordinates: restCoords,
   };
 
   return {
     success: true,
     isValid: true,
     isOpen: restaurant.isOpen,
-    subtotal: roundCurrency(subtotal),
+    subtotal: pricingSummary.subtotal,
     eligibleSubtotal: roundCurrency(eligibleSubtotal),
-    discountApplied: roundCurrency(discountApplied),
+    discountApplied: pricingSummary.discount,
+    pricingSummary: {
+      ...pricingSummary,
+      deliveryPricing,
+    },
     verifiedItems,
     freebieItem,
     couponSnapshot,
@@ -505,7 +565,14 @@ const localValidateCart = async ({ restaurantId, items, couponCode, userId = nul
  * Validate Cart via Catalog Microservice with Local DB Fallback
  * Single Source of Truth for Checkout Pricing and Stock.
  */
-const validateCart = async ({ restaurantId, items, couponCode, userId = null, couponOptOut = false }) => {
+const validateCart = async ({
+  restaurantId,
+  items,
+  couponCode,
+  userId = null,
+  couponOptOut = false,
+  deliveryLocation = null,
+}) => {
   // Normalize items payload for Catalog Service (strip client-tagged freebies; authoritative freebie injected by engine)
   const normalizedItems = (items || [])
     .filter((item) => item && item.isFreebie !== true)
@@ -529,6 +596,7 @@ const validateCart = async ({ restaurantId, items, couponCode, userId = null, co
         couponCode,
         userId,
         couponOptOut,
+        deliveryLocation,
       },
       getInternalSecretHeaders(),
       25000 // 25s timeout to comfortably absorb Render cold starts
@@ -548,10 +616,24 @@ const validateCart = async ({ restaurantId, items, couponCode, userId = null, co
     }
 
     console.warn(`⚠️ [CatalogClient] Catalog service returned status ${status}. Triggering local fallback.`);
-    return await localValidateCart({ restaurantId, items: normalizedItems, couponCode, userId, couponOptOut });
+    return await localValidateCart({
+      restaurantId,
+      items: normalizedItems,
+      couponCode,
+      userId,
+      couponOptOut,
+      deliveryLocation,
+    });
   } catch (err) {
     console.warn(`⚠️ [CatalogClient] Failed to reach Catalog Service at ${targetUrl}: ${err.message}. Triggering local fallback.`);
-    return await localValidateCart({ restaurantId, items: normalizedItems, couponCode, userId, couponOptOut });
+    return await localValidateCart({
+      restaurantId,
+      items: normalizedItems,
+      couponCode,
+      userId,
+      couponOptOut,
+      deliveryLocation,
+    });
   }
 };
 

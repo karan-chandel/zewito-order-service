@@ -1032,11 +1032,19 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     // 🏍️ Process Delivery Partner Payout via zewito-logistics-service microservice
     const payoutResult = await logisticsClient.processOrderDeliveryPayout(order, rider);
     const earnings = payoutResult.totalPayout;
+    const isCodOrder = ['cod', 'cash_on_delivery'].includes(String(order.paymentMethod || '').toLowerCase());
 
     await Order.findByIdAndUpdate(order._id, {
       $set: {
         'deliveryInfo.riderEarnings': earnings,
         'deliveryInfo.payoutSource': payoutResult.source,
+        ...(isCodOrder
+          ? {
+              'deliveryInfo.codCollectedAmount': payoutResult.codCollectedAmount || Number(order.finalAmount || 0),
+              'deliveryInfo.codCollectedAt': new Date(),
+              'deliveryInfo.codLedgerSynced': Boolean(payoutResult.codLedgerSynced),
+            }
+          : {}),
       }
     }).catch(() => {});
 
