@@ -175,6 +175,15 @@ const localValidateCart = async ({
                 ...(restaurant.contact ? { contact: restaurant.contact } : {}),
                 ...(restaurant.address ? { address: restaurant.address } : {}),
                 ...(restaurant.deliveryFee !== undefined ? { deliveryFee: restaurant.deliveryFee } : {}),
+                ...(restaurant.deliveryPricingMode ? { deliveryPricingMode: restaurant.deliveryPricingMode } : {}),
+                ...(restaurant.deliveryRadius !== undefined ? { deliveryRadius: restaurant.deliveryRadius } : {}),
+                ...(restaurant.minOrderForFreeDelivery !== undefined
+                  ? { minOrderForFreeDelivery: restaurant.minOrderForFreeDelivery }
+                  : {}),
+                ...(typeof restaurant.freeDeliveryEnabled === "boolean"
+                  ? { freeDeliveryEnabled: restaurant.freeDeliveryEnabled }
+                  : {}),
+                ...(restaurant.deliverySubsidyBearer ? { deliverySubsidyBearer: restaurant.deliverySubsidyBearer } : {}),
                 ...(restaurant.taxRate !== undefined ? { taxRate: restaurant.taxRate } : {}),
                 ...(restaurant.minOrderAmount !== undefined ? { minOrderAmount: restaurant.minOrderAmount } : {}),
                 ...(restaurant.deliveryTime !== undefined ? { deliveryTime: restaurant.deliveryTime } : {}),

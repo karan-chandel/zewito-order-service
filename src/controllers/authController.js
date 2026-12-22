@@ -797,6 +797,28 @@ exports.rateRider = async (req, res, next) => {
 };
 
 // ✅ Add Address
+/**
+ * Parses and validates an optional (latitude, longitude) pair; rejects NaN, out-of-range, or (0, 0).
+ */
+function parseOptionalAddressCoords(latitude, longitude) {
+  const hasLat = latitude !== undefined && latitude !== null && latitude !== "";
+  const hasLng = longitude !== undefined && longitude !== null && longitude !== "";
+  if (!hasLat && !hasLng) {
+    return { provided: false, valid: true, lat: undefined, lng: undefined };
+  }
+  const nLat = Number(latitude);
+  const nLng = Number(longitude);
+  const valid =
+    hasLat &&
+    hasLng &&
+    Number.isFinite(nLat) &&
+    Number.isFinite(nLng) &&
+    Math.abs(nLat) <= 90 &&
+    Math.abs(nLng) <= 180 &&
+    !(Math.abs(nLat) <= 0.0001 && Math.abs(nLng) <= 0.0001);
+  return { provided: true, valid, lat: valid ? nLat : undefined, lng: valid ? nLng : undefined };
+}
+
 exports.addAddress = async (req, res, next) => {
   try {
     const userId = req.user._id || req.user.userId;
@@ -829,9 +851,58 @@ exports.addAddress = async (req, res, next) => {
       });
     }
 
+    const coordCheck = parseOptionalAddressCoords(latitude, longitude);
+    if (!coordCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid non-zero latitude and longitude coordinates are required",
+      });
+    }
+    const parsedLat = coordCheck.lat;
+    const parsedLng = coordCheck.lng;
+
     let customer = await Customer.findById(userId);
     if (!customer) {
       return res.status(404).json({ success: false, error: "Customer not found" });
+    }
+
+    const normalizedType = ["home", "work", "other"].includes(type?.toLowerCase()) ? type.toLowerCase() : "other";
+    const normLine1 = addressLine1.trim().toLowerCase();
+    const normCity = city.trim().toLowerCase();
+    const normPin = String(pincode).trim();
+
+    const duplicateAddr = customer.addresses.find((addr) => {
+      const sameText =
+        String(addr.addressLine1 || "").trim().toLowerCase() === normLine1 &&
+        String(addr.city || "").trim().toLowerCase() === normCity &&
+        String(addr.pincode || "").trim() === normPin;
+      if (!sameText) return false;
+      if (parsedLat !== undefined && addr.latitude !== undefined && addr.longitude !== undefined) {
+        return Math.abs(addr.latitude - parsedLat) < 0.0005 && Math.abs(addr.longitude - parsedLng) < 0.0005;
+      }
+      return true;
+    });
+
+    if (duplicateAddr) {
+      const shouldBeDefault = customer.addresses.length <= 1 || Boolean(isDefault);
+      if (shouldBeDefault) {
+        customer.addresses.forEach((addr) => {
+          addr.isDefault = addr._id.toString() === duplicateAddr._id.toString();
+        });
+      }
+      duplicateAddr.type = normalizedType;
+      duplicateAddr.customLabel = normalizedType === "other" ? (customLabel || "").trim() : "";
+      if (parsedLat !== undefined && parsedLng !== undefined) {
+        duplicateAddr.latitude = parsedLat;
+        duplicateAddr.longitude = parsedLng;
+      }
+      await customer.save();
+      return res.status(200).json({
+        success: true,
+        message: "Address already exists; updated existing entry",
+        addresses: customer.addresses,
+        addedAddress: duplicateAddr,
+      });
     }
 
     // Determine if this address should be default:
@@ -845,17 +916,17 @@ exports.addAddress = async (req, res, next) => {
     }
 
     const newAddress = {
-      type: ["home", "work", "other"].includes(type?.toLowerCase()) ? type.toLowerCase() : "other",
-      customLabel: type?.toLowerCase() === "other" ? (customLabel || "").trim() : "",
+      type: normalizedType,
+      customLabel: normalizedType === "other" ? (customLabel || "").trim() : "",
       flatNumber: (flatNumber || "").trim(),
       addressLine1: addressLine1.trim(),
       addressLine2: (addressLine2 || "").trim(),
       landmark: (landmark || "").trim(),
       city: city.trim(),
       state: state.trim(),
-      pincode: String(pincode).trim(),
-      latitude: latitude ? parseFloat(latitude) : undefined,
-      longitude: longitude ? parseFloat(longitude) : undefined,
+      pincode: normPin,
+      latitude: parsedLat,
+      longitude: parsedLng,
       isDefault: shouldBeDefault,
       receiverName: (receiverName || "").trim(),
       receiverPhone: (receiverPhone || "").trim(),
@@ -923,8 +994,17 @@ exports.updateAddress = async (req, res, next) => {
     if (city !== undefined) address.city = city.trim();
     if (state !== undefined) address.state = state.trim();
     if (pincode !== undefined) address.pincode = String(pincode).trim();
-    if (latitude !== undefined) address.latitude = latitude ? parseFloat(latitude) : undefined;
-    if (longitude !== undefined) address.longitude = longitude ? parseFloat(longitude) : undefined;
+    const coordCheck = parseOptionalAddressCoords(latitude, longitude);
+    if (!coordCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid non-zero latitude and longitude coordinates are required",
+      });
+    }
+    if (coordCheck.provided) {
+      address.latitude = coordCheck.lat;
+      address.longitude = coordCheck.lng;
+    }
     if (receiverName !== undefined) address.receiverName = (receiverName || "").trim();
     if (receiverPhone !== undefined) address.receiverPhone = (receiverPhone || "").trim();
     if (deliveryInstructions !== undefined) address.deliveryInstructions = (deliveryInstructions || "").trim();

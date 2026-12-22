@@ -13,11 +13,16 @@ const MAX_DELIVERY_RADIUS_KM = (() => {
 })();
 
 const isValidCoord = (lat, lng) => {
+  if (lat === null || lat === undefined || lng === null || lng === undefined || lat === "" || lng === "") {
+    return false;
+  }
   const nLat = Number(lat);
   const nLng = Number(lng);
   return (
     Number.isFinite(nLat) &&
     Number.isFinite(nLng) &&
+    Math.abs(nLat) <= 90 &&
+    Math.abs(nLng) <= 180 &&
     !(Math.abs(nLat) <= 0.0001 && Math.abs(nLng) <= 0.0001)
   );
 };
@@ -57,12 +62,27 @@ function resolveMaxDeliveryRadiusKm(restaurant = {}) {
   return MAX_DELIVERY_RADIUS_KM;
 }
 
-function validateDeliveryServiceability({ distanceKm = null, restaurant = {} } = {}) {
+function validateDeliveryServiceability({ distanceKm = null, restaurant = {}, requireDistance = false } = {}) {
   const maxRadiusKm = resolveMaxDeliveryRadiusKm(restaurant);
   if (process.env.ENABLE_DELIVERY_RADIUS_CHECK === "false") {
     return { isServiceable: true, distanceKm, maxRadiusKm };
   }
-  if (!Number.isFinite(Number(distanceKm)) || Number(distanceKm) <= 0) {
+  const hasDistance =
+    distanceKm !== null &&
+    distanceKm !== undefined &&
+    distanceKm !== "" &&
+    Number.isFinite(Number(distanceKm)) &&
+    Number(distanceKm) >= 0;
+  if (!hasDistance) {
+    if (requireDistance) {
+      return {
+        isServiceable: false,
+        reason: "DELIVERY_COORDINATES_REQUIRED",
+        distanceKm: null,
+        maxRadiusKm,
+        message: "Valid delivery address coordinates (latitude, longitude) are required to check delivery range.",
+      };
+    }
     return { isServiceable: true, distanceKm: null, maxRadiusKm };
   }
   const dist = round2(Number(distanceKm));
@@ -99,7 +119,12 @@ function computeCustomerDeliveryFee({ subtotal = 0, distanceKm = null, restauran
       ? "FLAT"
       : "DISTANCE_SLAB";
 
-  const hasValidDistance = Number.isFinite(Number(distanceKm)) && Number(distanceKm) > 0;
+  const hasValidDistance =
+    distanceKm !== null &&
+    distanceKm !== undefined &&
+    distanceKm !== "" &&
+    Number.isFinite(Number(distanceKm)) &&
+    Number(distanceKm) >= 0;
   const effectiveDistance = hasValidDistance ? round2(Number(distanceKm)) : null;
 
   let baseDeliveryFee = 0;

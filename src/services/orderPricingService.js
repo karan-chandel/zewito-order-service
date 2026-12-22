@@ -1,6 +1,7 @@
 const Coupon = require("../models/Coupon");
 const { calculateDeliveryEarnings } = require("../utils/deliveryUtils");
 const {
+  isValidCoord,
   round2: roundCurrency,
   computeCustomerDeliveryFee,
   calculateRoundedBillTotals,
@@ -104,11 +105,22 @@ function buildRoute(orderObj) {
   const cityStr = orderObj.deliveryAddress?.city || "";
   const custAddress = `${addrLine}${addrLine && cityStr ? ", " : ""}${cityStr}` || "Customer Location";
 
+  const restHasValidCoords = isValidCoord(restLat, restLng);
+  const custHasValidCoords = isValidCoord(custLat, custLng);
+
   return {
-    restaurantLocation: { lat: restLat, lng: restLng, address: restAddress },
-    customerLocation: { lat: custLat, lng: custLng, address: custAddress },
+    restaurantLocation: {
+      lat: restHasValidCoords ? Number(restLat) : null,
+      lng: restHasValidCoords ? Number(restLng) : null,
+      address: restAddress,
+    },
+    customerLocation: {
+      lat: custHasValidCoords ? Number(custLat) : null,
+      lng: custHasValidCoords ? Number(custLng) : null,
+      address: custAddress,
+    },
     polyline: orderObj.route?.polyline || "",
-    distance: orderObj.deliveryInfo?.distance || null,
+    distance: orderObj.deliveryInfo?.distance ?? null,
   };
 }
 

@@ -35,15 +35,32 @@ const idempotency = (options = {}) => {
     // 2. Smart Fingerprint Fallback for older clients that don't send X-Idempotency-Key
     if (!key) {
       isFingerprintFallback = true;
+      const addr = req.body?.deliveryAddress;
+      const addrCoords = addr && typeof addr === "object" ? addr.coordinates || addr : null;
       const normalizedPayload = {
         userId: userId.toString(),
         restaurantId: req.body?.restaurantId || "",
         couponCode: typeof req.body?.couponCode === "string" ? req.body.couponCode.trim().toUpperCase() : "",
-        addressId: req.body?.addressId || req.body?.deliveryAddressId || "",
+        couponOptOut: Boolean(req.body?.couponOptOut),
+        addressId: req.body?.addressId || req.body?.deliveryAddressId || (typeof addr === "string" ? addr : ""),
+        deliveryAddressSignature:
+          addr && typeof addr === "object"
+            ? {
+                line1: String(addr.addressLine1 || "").trim().toLowerCase(),
+                lat: addrCoords?.lat ?? addrCoords?.latitude ?? null,
+                lng: addrCoords?.lng ?? addrCoords?.longitude ?? null,
+              }
+            : null,
         items: (Array.isArray(req.body?.items) ? req.body.items : []).map((i) => ({
           id: i.menuItemId || i.itemId,
           qty: i.quantity,
           price: i.price,
+          variant: i.variant?.name || i.variantName || (typeof i.variant === "string" ? i.variant : ""),
+          addons: Array.isArray(i.addonNames)
+            ? [...i.addonNames].sort()
+            : Array.isArray(i.addons)
+              ? i.addons.map((a) => (typeof a === "string" ? a : a?.name || "")).filter(Boolean).sort()
+              : [],
         })),
         paymentMethod: req.body?.paymentMethod || "",
       };

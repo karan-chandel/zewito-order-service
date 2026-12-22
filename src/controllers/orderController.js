@@ -134,6 +134,22 @@ exports.createOrder = async (req, res, next) => {
       paymentMethod = "online";
     }
 
+    if (!["cod", "online"].includes(paymentMethod)) {
+      return res.status(400).json({
+        success: false,
+        error: "Unsupported paymentMethod. Currently only Cash on Delivery (cod) is supported.",
+        reason: "PAYMENT_METHOD_UNSUPPORTED",
+      });
+    }
+
+    if (paymentMethod !== "cod" && process.env.ENABLE_ONLINE_PAYMENTS !== "true") {
+      return res.status(400).json({
+        success: false,
+        error: "Only Cash on Delivery (COD) is currently supported. Online payments are not active yet.",
+        reason: "PAYMENT_METHOD_UNSUPPORTED",
+      });
+    }
+
     let cartUserId = req.user._id;
     let cart = await Cart.findOne({ userId: cartUserId });
     if ((!cart || !cart.items || cart.items.length === 0) && catalogClient.getUserCart) {
@@ -247,6 +263,9 @@ exports.createOrder = async (req, res, next) => {
     const serviceabilityCheck = validateDeliveryServiceability({
       distanceKm: initialDistanceKm,
       restaurant: restaurantSnapshot,
+      requireDistance:
+        Boolean(restCoordsForOrder) &&
+        process.env.ALLOW_MISSING_DELIVERY_COORDS !== "true",
     });
     if (!serviceabilityCheck.isServiceable) {
       return res.status(400).json({
@@ -369,27 +388,25 @@ exports.createOrder = async (req, res, next) => {
         deliveryAddress.coordinates?.longitude ??
         deliveryAddress.longitude;
 
-      const parsedCustLat =
-        rawCustLat !== undefined && rawCustLat !== null && !isNaN(Number(rawCustLat))
-          ? Number(rawCustLat)
-          : 0;
-      const parsedCustLng =
-        rawCustLng !== undefined && rawCustLng !== null && !isNaN(Number(rawCustLng))
-          ? Number(rawCustLng)
-          : 0;
+      const hasValidCustCoords = isValidCoord(rawCustLat, rawCustLng);
+      const parsedCustLat = hasValidCustCoords ? Number(rawCustLat) : null;
+      const parsedCustLng = hasValidCustCoords ? Number(rawCustLng) : null;
 
       const normalizedDeliveryAddress = {
         ...deliveryAddress,
-        coordinates: {
-          lat: parsedCustLat,
-          lng: parsedCustLng,
-        },
+        coordinates: hasValidCustCoords
+          ? { lat: parsedCustLat, lng: parsedCustLng }
+          : undefined,
       };
+
+      const rawRestLat = restAddress.geolocation?.latitude ?? restAddress.coordinates?.lat;
+      const rawRestLng = restAddress.geolocation?.longitude ?? restAddress.coordinates?.lng;
+      const hasValidRestCoords = isValidCoord(rawRestLat, rawRestLng);
 
       const route = {
         restaurantLocation: {
-          lat: restAddress.geolocation?.latitude || restAddress.coordinates?.lat || 0,
-          lng: restAddress.geolocation?.longitude || restAddress.coordinates?.lng || 0,
+          lat: hasValidRestCoords ? Number(rawRestLat) : null,
+          lng: hasValidRestCoords ? Number(rawRestLng) : null,
           address: restAddress.addressLine1 || `${restaurantSnapshot.nameSnapshot || ""}, ${restAddress.city || ""}`,
         },
         customerLocation: {
@@ -801,24 +818,7 @@ exports.getMyOrders = async (req, res, next) => {
         };
       }
 
-      // 🛡️ Auto-Heal: Replace placeholder User_xxxx with customer's real name from deliveryAddress
-    const singleDeliveryReceiver =
-      orderObj.deliveryAddress?.receiverName ||
-      orderObj.deliveryAddress?.name;
-
-    if (!orderObj.customerId) {
-      orderObj.customerId = {
-        _id: order.customerId,
-        name: (singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_")) ? singleDeliveryReceiver : "Customer",
-        phone: orderObj.deliveryAddress?.receiverPhone || "",
-      };
-    } else if (!orderObj.customerId.name || orderObj.customerId.name.startsWith("User_")) {
-      if (singleDeliveryReceiver && !singleDeliveryReceiver.startsWith("User_")) {
-        orderObj.customerId.name = singleDeliveryReceiver;
-      }
-    }
-
-    orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
+      orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
       enrichOrderTiming(orderObj);
       if (req.user.role === 'restaurant') {
         orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
@@ -1077,6 +1077,18 @@ exports.updateOrderStatus = async (req, res, next) => {
           error: "Not allowed: This order belongs to another restaurant"
         });
       }
+      if (hasStatusInput && ['picked_up', 'out_for_delivery', 'arrived_at_location', 'delivered'].includes(status)) {
+        return res.status(403).json({
+          success: false,
+          error: "Restaurants cannot mark orders as picked up or delivered. Delivery partner must verify pickup OTP and complete delivery."
+        });
+      }
+      if (hasStatusInput && status === 'cancelled' && ['picked_up', 'out_for_delivery', 'arrived_at_location'].includes(order.status)) {
+        return res.status(409).json({
+          success: false,
+          error: `Cannot cancel order after it is already '${order.status}'`
+        });
+      }
     }
 
     if (req.user.role === 'rider') {
@@ -1096,11 +1108,12 @@ exports.updateOrderStatus = async (req, res, next) => {
       status = order.status;
     }
 
-    const statusChanged = status !== order.status;
-    if (statusChanged && ['delivered', 'cancelled'].includes(order.status)) {
+    const previousStatus = order.status;
+    const statusChanged = status !== previousStatus;
+    if (statusChanged && ['delivered', 'cancelled'].includes(previousStatus)) {
       return res.status(409).json({
         success: false,
-        error: `Order is already '${order.status}' and cannot transition to '${status}'`
+        error: `Order is already '${previousStatus}' and cannot transition to '${status}'`
       });
     }
     order.status = status;
@@ -1155,17 +1168,16 @@ exports.updateOrderStatus = async (req, res, next) => {
       order.cancelledAt = new Date();
 
     if (status === 'delivered') {
-      if (order.paymentMethod === 'cod' && order.paymentStatus !== 'paid') {
+      const isCodOrder = ['cod', 'cash_on_delivery'].includes(String(order.paymentMethod || '').toLowerCase());
+      if (isCodOrder && order.paymentStatus !== 'paid') {
         order.paymentStatus = 'paid';
       }
 
-      if (!['cod', 'cash_on_delivery'].includes(order.paymentMethod)) {
-        if (order.paymentStatus !== 'paid') {
-          return res.status(400).json({
-            success: false,
-            error: "Cannot mark as delivered. Payment not completed yet."
-          });
-        }
+      if (!isCodOrder && order.paymentStatus !== 'paid') {
+        return res.status(400).json({
+          success: false,
+          error: "Cannot mark as delivered. Payment not completed yet."
+        });
       }
 
       order.deliveryInfo.deliveredAt = new Date();
@@ -1173,7 +1185,33 @@ exports.updateOrderStatus = async (req, res, next) => {
       order.deliveredAt = new Date();
     }
 
-    await order.save();
+    const commitFilter = statusChanged
+      ? { _id: order._id, status: previousStatus }
+      : { _id: order._id };
+    const committedOrder = await Order.findOneAndUpdate(
+      commitFilter,
+      {
+        $set: {
+          status: order.status,
+          statusHistory: order.statusHistory,
+          orderConfirmedAt: order.orderConfirmedAt,
+          estimatedDeliveryMinutes: order.estimatedDeliveryMinutes,
+          estimatedDelivery: order.estimatedDelivery,
+          prepOverdueNotifiedAt: order.prepOverdueNotifiedAt,
+          deliveryInfo: order.deliveryInfo,
+          cancelledAt: order.cancelledAt,
+          paymentStatus: order.paymentStatus,
+          deliveredAt: order.deliveredAt,
+        },
+      },
+      { new: true }
+    );
+    if (!committedOrder) {
+      return res.status(409).json({
+        success: false,
+        error: "Order status was modified concurrently by another request. Please refresh and try again."
+      });
+    }
 
     // Release claimed coupon/offer usage count when transitioning into cancelled
     if (statusChanged && status === 'cancelled') {
@@ -1403,9 +1441,9 @@ exports.cancelOrder = async (req, res, next) => {
     if (!custId || custId !== req.user._id.toString())
       return res.status(403).json({ success: false, error: "Not allowed" });
 
-    const nonCancellable = ['out_for_delivery', 'delivered', 'cancelled'];
+    const nonCancellable = ['picked_up', 'out_for_delivery', 'arrived_at_location', 'delivered', 'cancelled'];
     if (nonCancellable.includes(existingOrder.status)) {
-      return res.status(400).json({ success: false, error: "Order cannot be cancelled now" });
+      return res.status(400).json({ success: false, error: "Order cannot be cancelled after pickup or completion" });
     }
 
     const cancelledAt = new Date();
@@ -1431,18 +1469,16 @@ exports.cancelOrder = async (req, res, next) => {
     // Release claimed coupon/offer usage count on cancellation
     releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
 
-    // 🛵 Release assigned rider if order is cancelled
+    // 🛵 Release assigned rider if order is cancelled by customer (without penalizing rider cancellation metrics)
     if (order.riderId) {
       const riderMongoId = (order.riderId?._id || order.riderId);
       await Promise.all([
         Rider.findByIdAndUpdate(riderMongoId, {
-          $set: { isAvailable: true, currentOrder: null },
-          $inc: { cancelledDeliveries: 1 }
+          $set: { isAvailable: true, currentOrder: null }
         }).catch(err => console.error("Error releasing rider on order cancellation:", err)),
         riderClient.syncRiderStats(riderMongoId, {
           isAvailable: true,
           currentOrder: null,
-          incrementCancelledDeliveries: 1,
         }).catch(() => {}),
       ]);
     }
@@ -1811,15 +1847,6 @@ exports.updateRiderLocation = async (req, res, next) => {
       emitSocket(io, rooms, 'rider_location_changed', locationPayload);
       emitSocket(io, rooms, 'rider_location_update', locationPayload);
     }
-
-    await createNotification({
-      userId: order.customerId,
-      title: 'Rider Location Updated',
-      message: `Rider is on the way with your order #${order.orderId}`,
-      type: 'delivery',
-      data: { orderId: order.orderId, location: { lat, lng }, type: 'rider_location' },
-      priority: 'low'
-    });
 
     res.json({
       success: true,

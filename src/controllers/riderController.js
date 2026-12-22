@@ -860,18 +860,35 @@ exports.acceptOrder = async (req, res, next) => {
   }
 };
 
+/**
+ * Resolves all candidate ObjectIds for the authenticated rider across Core DB and rider microservice.
+ */
+async function resolveCandidateRiderIds(req) {
+  const resolvedRider = await riderClient.getRiderById(req.user._id, req.user.phone).catch(() => null);
+  const candidateRiderIds = [...new Set(
+    [req.user._id, resolvedRider?._id]
+      .filter(Boolean)
+      .map((id) => String(id))
+      .filter((id) => mongoose.Types.ObjectId.isValid(id))
+  )];
+  return { resolvedRider, candidateRiderIds };
+}
+
 // ✅ Get Accepted/Ongoing Orders
 exports.getAcceptedOrders = async (req, res, next) => {
   try {
-    const acceptedOrders = await Order.find({
-      riderId: req.user._id,
-      status: {
-        $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery']
-      }
-    })
-      .populate('restaurantId', 'name address')
-      .populate('customerId', 'name phone')
-      .sort({ createdAt: -1 });
+    const { candidateRiderIds } = await resolveCandidateRiderIds(req);
+    const acceptedOrders = candidateRiderIds.length > 0
+      ? await Order.find({
+          riderId: { $in: candidateRiderIds },
+          status: {
+            $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location']
+          }
+        })
+          .populate('restaurantId', 'name address')
+          .populate('customerId', 'name phone')
+          .sort({ createdAt: -1 })
+      : [];
 
     res.json({
       success: true,
@@ -1198,13 +1215,7 @@ exports.updateOrderStatusByRider = async (req, res, next) => {
 exports.getCurrentOrders = async (req, res, next) => {
   try {
     const ACTIVE_STATUSES = ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'];
-    const resolvedRider = await riderClient.getRiderById(req.user._id, req.user.phone).catch(() => null);
-    const candidateRiderIds = [...new Set(
-      [req.user._id, resolvedRider?._id]
-        .filter(Boolean)
-        .map((id) => String(id))
-        .filter((id) => mongoose.Types.ObjectId.isValid(id))
-    )];
+    const { resolvedRider, candidateRiderIds } = await resolveCandidateRiderIds(req);
 
     let currentOrders = candidateRiderIds.length > 0
       ? await Order.find({
@@ -1266,7 +1277,12 @@ exports.getCurrentOrders = async (req, res, next) => {
 // ✅ Get Rider Earnings & Analytics
 exports.getRiderEarnings = async (req, res, next) => {
   try {
-    const rider = await Rider.findById(req.user._id);
+    const { resolvedRider, candidateRiderIds } = await resolveCandidateRiderIds(req);
+    const localRider = candidateRiderIds.length > 0
+      ? await Rider.findOne({ _id: { $in: candidateRiderIds } })
+      : null;
+    const rider = localRider || resolvedRider;
+
     if (!rider) {
       return res.status(404).json({
         success: false,
@@ -1274,13 +1290,15 @@ exports.getRiderEarnings = async (req, res, next) => {
       });
     }
 
-    const recentDeliveries = await Order.find({
-      riderId: rider._id,
-      status: 'delivered'
-    })
-      .sort({ deliveredAt: -1 })
-      .limit(50)
-      .select('deliveryInfo.riderEarnings deliveredAt');
+    const recentDeliveries = candidateRiderIds.length > 0
+      ? await Order.find({
+          riderId: { $in: candidateRiderIds },
+          status: 'delivered'
+        })
+          .sort({ deliveredAt: -1 })
+          .limit(50)
+          .select('deliveryInfo.riderEarnings deliveredAt')
+      : [];
 
     const analytics = {
       totalEarnings: rider.earnings?.total || 0,
@@ -1308,10 +1326,15 @@ exports.getRiderEarnings = async (req, res, next) => {
 // ✅ Get Rider History
 exports.getRiderHistory = async (req, res, next) => {
   try {
-    const { page = 1, limit = 20, status } = req.query;
-    const skip = (page - 1) * limit;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const status = req.query.status;
+    const skip = (pageNum - 1) * limitNum;
 
-    const filter = { riderId: req.user._id };
+    const { candidateRiderIds } = await resolveCandidateRiderIds(req);
+    const filter = {
+      riderId: candidateRiderIds.length > 0 ? { $in: candidateRiderIds } : req.user._id,
+    };
     if (status) filter.status = status;
 
     const deliveries = await Order.find(filter)
@@ -1319,7 +1342,7 @@ exports.getRiderHistory = async (req, res, next) => {
       .populate('customerId', 'name phone')
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(parseInt(limit));
+      .limit(limitNum);
 
     const total = await Order.countDocuments(filter);
 
@@ -1342,15 +1365,16 @@ exports.getRiderHistory = async (req, res, next) => {
       return obj;
     });
 
+    const totalPages = Math.ceil(total / limitNum) || 1;
     res.json({
       success: true,
       data: sanitizedDeliveries,
       pagination: {
-        currentPage: parseInt(page),
-        totalPages: Math.ceil(total / limit),
+        currentPage: pageNum,
+        totalPages,
         totalDeliveries: total,
-        hasNext: page < Math.ceil(total / limit),
-        hasPrev: page > 1
+        hasNext: pageNum < totalPages,
+        hasPrev: pageNum > 1
       }
     });
   } catch (error) {

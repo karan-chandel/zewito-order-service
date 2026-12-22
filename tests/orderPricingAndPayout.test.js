@@ -1,15 +1,40 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { calculateOrderTotals } = require("../src/services/orderPricingService");
+const { calculateOrderTotals, buildRoute } = require("../src/services/orderPricingService");
 const { getPeakHourBonus, calculateDeliveryEarnings } = require("../src/utils/deliveryUtils");
-const { validateDeliveryServiceability } = require("../src/utils/deliveryFeePolicy");
+const { isValidCoord, validateDeliveryServiceability } = require("../src/utils/deliveryFeePolicy");
 
-test("validateDeliveryServiceability blocks distances beyond 6 km", () => {
+test("validateDeliveryServiceability blocks distances beyond 6 km and requires coords when enforced", () => {
+  const sameSpot = validateDeliveryServiceability({ distanceKm: 0, restaurant: { name: "kk bakery" }, requireDistance: true });
+  assert.equal(sameSpot.isServiceable, true);
+  assert.equal(sameSpot.distanceKm, 0);
+
   const ok = validateDeliveryServiceability({ distanceKm: 6, restaurant: { name: "kk bakery" } });
   assert.equal(ok.isServiceable, true);
   const blocked = validateDeliveryServiceability({ distanceKm: 43.06, restaurant: { name: "kk bakery" } });
   assert.equal(blocked.isServiceable, false);
   assert.equal(blocked.reason, "OUT_OF_DELIVERY_RANGE");
+
+  const missingCoords = validateDeliveryServiceability({ distanceKm: null, restaurant: { name: "kk bakery" }, requireDistance: true });
+  assert.equal(missingCoords.isServiceable, false);
+  assert.equal(missingCoords.reason, "DELIVERY_COORDINATES_REQUIRED");
+});
+
+test("isValidCoord and buildRoute reject (0,0) and out-of-range coordinates", () => {
+  assert.equal(isValidCoord(0, 0), false);
+  assert.equal(isValidCoord(95, 75), false);
+  assert.equal(isValidCoord(29.515, 75.455), true);
+
+  const route = buildRoute({
+    restaurantId: { name: "Our Cafe Time", address: { geolocation: { latitude: 0, longitude: 0 }, addressLine1: "Main Road", city: "Fatehabad" } },
+    deliveryAddress: { coordinates: { lat: 0, lng: 0 }, addressLine1: "Shop 4", city: "Fatehabad" },
+    deliveryInfo: { distance: 0 },
+  });
+  assert.equal(route.restaurantLocation.lat, null);
+  assert.equal(route.restaurantLocation.lng, null);
+  assert.equal(route.customerLocation.lat, null);
+  assert.equal(route.customerLocation.lng, null);
+  assert.equal(route.distance, 0);
 });
 
 test("calculateOrderTotals decouples rider payout from customer free delivery and rounds payable to whole rupee", () => {

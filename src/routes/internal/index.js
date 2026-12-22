@@ -264,6 +264,12 @@ router.post("/restaurant-sync", async (req, res, next) => {
       deliveryTime,
       minOrderAmount,
       deliveryFee,
+      deliveryPricingMode,
+      deliveryRadius,
+      minOrderForFreeDelivery,
+      freeDeliveryEnabled,
+      deliverySubsidyBearer,
+      taxRate,
     } = req.body;
     const partnerId = ownerId || userId;
 
@@ -319,6 +325,20 @@ router.post("/restaurant-sync", async (req, res, next) => {
         ...(Array.isArray(images) && images.length > 0 ? { images } : {}),
         ...(typeof isOpen === "boolean" ? { isOpen } : {}),
         ...(typeof isActive === "boolean" ? { isActive } : {}),
+        ...(deliveryTime !== undefined ? { deliveryTime: Number(deliveryTime) } : {}),
+        ...(minOrderAmount !== undefined ? { minOrderAmount: Number(minOrderAmount) } : {}),
+        ...(deliveryFee !== undefined ? { deliveryFee: Number(deliveryFee) } : {}),
+        ...(deliveryPricingMode ? { deliveryPricingMode } : {}),
+        ...(deliveryRadius !== undefined ? { deliveryRadius: Number(deliveryRadius) } : {}),
+        ...(minOrderForFreeDelivery !== undefined
+          ? {
+              minOrderForFreeDelivery:
+                minOrderForFreeDelivery === null ? null : Number(minOrderForFreeDelivery),
+            }
+          : {}),
+        ...(typeof freeDeliveryEnabled === "boolean" ? { freeDeliveryEnabled } : {}),
+        ...(deliverySubsidyBearer ? { deliverySubsidyBearer } : {}),
+        ...(taxRate !== undefined ? { taxRate: Number(taxRate) } : {}),
         ...(restAddress.addressLine1 ? { "address.addressLine1": restAddress.addressLine1 } : {}),
         ...(restAddress.city ? { "address.city": restAddress.city } : {}),
         ...(restAddress.state ? { "address.state": restAddress.state } : {}),
