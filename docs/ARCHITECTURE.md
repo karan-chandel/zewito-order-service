@@ -8,19 +8,19 @@
 
 ## 🏛️ 1. Architecture Overview: Microservices Fleet Topology
 
-The Zewito Backend is structured as an **Enterprise 6-Service Microservices Architecture** orchestrated by a Central API Gateway:
+The Zewito Backend is structured as an **Enterprise 6-Domain Microservices + 1 API Gateway Architecture**:
 
 ```
                               ┌────────────────────────────────────────┐
                               │            Clients                     │
                               │  - Web Admin / Restaurant / Delivery   │
-                              │  - Flutter Web & Mobile (Android/iOS)  │
+                              │  - Angular Rider PWA & Flutter App     │
                               └───────────────────┬────────────────────┘
                                                   │
                                                   ▼ (Port 8000)
                               ┌────────────────────────────────────────┐
                               │           zewito-api-gateway           │
-                              │  (Central Routing, CORS, Keep-Alive)   │
+                              │  (Central Routing, CORS, Proxy Shield) │
                               └───────┬─────┬───────┬─────┬───────┬────┘
                                       │     │       │     │       │
                   ┌───────────────────┘     │       │     │       └───────────────────┐
@@ -29,23 +29,19 @@ The Zewito Backend is structured as an **Enterprise 6-Service Microservices Arch
   │    zewito-catalog-service     │ │zewito-auth- │ │ │zewito-logistics-servic│ │     zewito-order-service      │
   │   (`zewito-catalog-service`)  │ │service      │ │ │(Payout/Tracking Engine│ │          (`FoodBE`)           │
   ├───────────────────────────────┤ ├─────────────┤ │ ├───────────────────────┤ ├───────────────────────────────┤
-  │ • Restaurant Discovery & Info │ │• Central IAM│ │ │• Realtime Redis GEO   │ │ • Order State Machine         │
+  │ • Restaurant Discovery & Info │ │• Central IAM│ │ │• Realtime Redis GEO   │ │ • Order State Machine & SLA   │
   │ • Menus & Categories (Dishes) │ │• Rotatable  │ │ │• High-freq Geopings   │ │ • Socket.io Live GPS Tracking │
-  │ • Restaurant Onboarding & KYC │ │  Tokens     │ │ │• Double-Entry Wallet  │ │ • Razorpay Payments & Ledgers │
-  │ • Shopping Cart (CRUD)        │ │• SMSCloud   │ │ │• Distance Slabs Payout│ │ • Customer Order History      │
-  │ • Restaurant Coupons          │ │  DLT Gateway│ │ └───────────┬───────────┘ └───────────────┬───────────────┘
-  └───────────────┬───────────────┘ └─────┬───────┘ │             │                              │
-                  │                       │         ▼ (5053)      │                              │
-                  │                       │  ┌──────────────┐     │                              │
-                  │                       │  │zewito-admin- │     │                              │
-                  │                       │  │service       │     │                              │
-                  │                       │  ├──────────────┤     │                              │
-                  │                       │  │• Audit Logs  │     │                              │
-                  │                       │  │• KYC Approval│     │                              │
-                  │                       │  │• CRM Tickets │     │                              │
-                  │                       │  └──────┬───────┘     │                              │
-                  ▼                       ▼         ▼             ▼                              ▼
-         [DB: zewito-core-db]      [DB: zewito-auth-db] [DB: zewito-admin-db] [DB: zewito-logistics-db]   [DB: zewito-core-db]
+  │ • Restaurant Onboarding & KYC │ │  Tokens     │ │ │• Double-Entry Wallet  │ │ • COD-Only Checkout & Rounding│
+  │ • Shopping Cart (CRUD)        │ │• SMSCloud   │ │ │• CodCashLedger (COD)  │ │ • Customer Order History      │
+  │ • Restaurant Coupons          │ │  DLT Gateway│ │ │• Distance Slabs Payout│ │ • Pickup OTP & Route Polyline │
+  └───────────────┬───────────────┘ └─────┬───────┘ │ └───────────┬───────────┘ └───────────────┬───────────────┘
+                  │                       │         ▼ (5053)      │       ▼ (Port 5054)           │
+                  │                       │  ┌──────────────┐     │  ┌──────────────────────┐     │
+                  │                       │  │zewito-admin- │     │  │ zewito-rider-service │     │
+                  │                       │  │service       │     │  │  (Rider & KYC Mgmt)  │     │
+                  │                       │  └──────┬───────┘     │  └──────────┬───────────┘     │
+                  ▼                       ▼         ▼             ▼             ▼                 ▼
+         [DB: zewito-core-db]      [DB: zewito-auth-db] [DB: zewito-admin-db] [DB: zewito-logistics-db] [DB: zewito-rider-db] [DB: zewito-core-db]
 ```
 
 ### Active Repositories in Production:
@@ -173,8 +169,9 @@ To scale the platform to 100,000+ daily active users with 99.99% uptime:
 
 ## 🔄 6. November–December 2026 Architecture Updates (Tax, KYC, Sockets & Azure VM)
 
-1. **Authoritative Billing & GST Pipeline**:
-   - Cart (`zewito-catalog-service`), Checkout (`FoodFE/delivery-hub`), and Order creation (`FoodBE/src/controllers/orderController.js` + `src/services/orderPricingService.js`) enforce `tax = round2((Math.max(0, subtotal - discount) * taxRate) / 100)` with 2-decimal precision and nullish `taxRate ?? 5` handling for `0%` non-GST outlets.
+1. **Authoritative Billing, Radius & COD Pipeline**:
+   - Cart (`zewito-catalog-service`), Checkout (`FoodFE/delivery-hub`), and Order creation (`FoodBE/src/controllers/orderController.js` + `src/services/orderPricingService.js`) use integer-paise math (`tax = round2((taxableAmount * taxRate) / 100)`) and round `finalAmount = Math.round(rawTotal)` with explicit `rawTotal` and `roundOff` (`deliveryFeePolicy.js`).
+   - Enforces COD-only (`ENABLE_ONLINE_PAYMENTS=false`), `6 km` max delivery radius (`MAX_DELIVERY_RADIUS_KM=6`), `₹199` free delivery threshold, decoupled rider earnings + isolated `CodCashLedger` sync (`zewito-logistics-service`), and encoded `route.polyline`.
 2. **Multi-Client Socket.io Topology & Pickup OTP (`src/middlewares/socket.js`, `src/utils/pickupOtp.js`)**:
    - `src/middlewares/socket.js` accepts `rider_app_location_update`, `rider_location_update`, `join:rider`, and `rider:duty`, rejecting invalid `(0, 0)` coordinates.
    - `updateOrderStatus` emits `order_status_changed` and `order_status_update`, plus `order:offer:rider` on `ready_for_pickup`.

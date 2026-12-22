@@ -7,7 +7,8 @@
 ## 📌 Architectural Overview
 
 `zewito-order-service` (`FoodBE`) operates as the central transaction heartbeat of the Zewito Microservices Ecosystem:
-- **Order State Machine**: Enforces atomic state transitions: `pending` → `confirmed` → `preparing` → `ready_for_pickup` → `assigned_to_rider` → `picked_up` → `out_for_delivery` → `arrived_at_location` → `delivered` / `cancelled` / `failed`.
+- **Order State Machine**: Enforces atomic state transitions: `pending` → `confirmed` → `preparing` → `ready_for_pickup` → `assigned_to_rider` → `picked_up` → `out_for_delivery` → `arrived_at_location` → `delivered` / `cancelled` / `failed`. Automated SLA sweeps (`src/services/orderLifecycleJob.js`) send 5-min pending reminders and auto-cancel unaccepted pending orders after 15 min.
+- **Pricing, 6 km Radius & COD-Only Checkout**: Distance-slab customer delivery fee (`₹20`/`₹30`/`₹45`), `6 km` max serviceability radius (`MAX_DELIVERY_RADIUS_KM=6`), `₹199` free delivery threshold (`FREE_DELIVERY_MIN_ORDER=199`), integer-paise whole-rupee rounding (`rawTotal`, `roundOff`, `finalAmount`), COD-only active payment guard (`ENABLE_ONLINE_PAYMENTS=false`), OSRM/encoded `route.polyline` generation, and unified `summary` across checkout/single/track order endpoints.
 - **Single Source of Truth Database (`zewito-core-db`)**: Shares catalog entities (`restaurants`, `menuitems`, `categories`, `coupons`) with `zewito-catalog-service` to avoid cross-database join failures.
 - **Realtime WebSocket Hub**: Powers bidirectional driver GPS streaming, order status updates, and rider offers over `Socket.IO` with `@socket.io/redis-adapter` and Redis Pub/Sub (`zewito:tracking:events`).
 - **Checkout Hardening**: Request idempotency (`src/middlewares/idempotency.js`, `X-Idempotency-Key` / SHA-256 fingerprint), `offer_guard` concurrency locks, atomic coupon claims, and server-side authoritative cart pricing (`src/utils/catalogClient.js`, `src/services/orderPricingService.js`).
@@ -94,8 +95,8 @@ node -c server.js
 node -c app.js
 node -c src/config/config.js
 
-# Run unit tests (e.g. catalog-verified isVeg snapshot integrity):
-node --test tests/vegOrderIntegrity.test.js
+# Run unit tests (pricing/payout, lifecycle job, and veg snapshot integrity):
+node --test tests/vegOrderIntegrity.test.js tests/orderLifecycleJob.test.js tests/orderPricingAndPayout.test.js
 
 # Start in development or production mode:
 npm run dev

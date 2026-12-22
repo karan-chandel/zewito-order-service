@@ -629,18 +629,30 @@ exports.rateRestaurant = async (req, res, next) => {
     if (!customer)
       return res.status(404).json({ success: false, error: "Customer not found" });
 
-    const order = await Order.findOne({
-      orderId,
-      customerId: userId,
-      restaurantId,
-      status: "delivered",
-    });
+    const reviewText = typeof review === 'string' ? review : '';
+    const order = await Order.findOneAndUpdate(
+      {
+        orderId,
+        customerId: userId,
+        restaurantId,
+        status: "delivered",
+        $or: [{ restaurantRating: null }, { restaurantRating: { $exists: false } }],
+      },
+      {
+        $set: {
+          restaurantRating: numericRating,
+          restaurantReview: reviewText,
+        },
+      },
+      { new: true }
+    );
 
-    if (!order)
-      return res.status(400).json({ success: false, error: "Invalid or undelivered order for this restaurant" });
-
-    if (order.restaurantRating !== undefined && order.restaurantRating !== null) {
-      return res.status(400).json({
+    if (!order) {
+      const existingOrder = await Order.findOne({ orderId, customerId: userId, restaurantId }).lean();
+      if (!existingOrder || existingOrder.status !== "delivered") {
+        return res.status(400).json({ success: false, error: "Invalid or undelivered order for this restaurant" });
+      }
+      return res.status(409).json({
         success: false,
         error: "You have already rated this restaurant for this order",
       });
@@ -664,7 +676,7 @@ exports.rateRestaurant = async (req, res, next) => {
       customerId: userId,
       orderId,
       rating: numericRating,
-      review: typeof review === 'string' ? review : '',
+      review: reviewText,
       createdAt: new Date(),
     });
 
@@ -679,13 +691,9 @@ exports.rateRestaurant = async (req, res, next) => {
       orderId,
       restaurantId,
       rating: numericRating,
-      review: typeof review === 'string' ? review : '',
+      review: reviewText,
     });
     await customer.save();
-
-    order.restaurantRating = numericRating;
-    order.restaurantReview = typeof review === 'string' ? review : '';
-    await order.save();
 
     catalogClient.syncRestaurantReview(restaurantId, {
       customerId: userId,
@@ -723,18 +731,30 @@ exports.rateRider = async (req, res, next) => {
     if (!customer)
       return res.status(404).json({ success: false, error: "Customer not found" });
 
-    const order = await Order.findOne({
-      orderId,
-      customerId: userId,
-      riderId,
-      status: "delivered",
-    });
+    const reviewText = typeof review === 'string' ? review : '';
+    const order = await Order.findOneAndUpdate(
+      {
+        orderId,
+        customerId: userId,
+        riderId,
+        status: "delivered",
+        $or: [{ riderRating: null }, { riderRating: { $exists: false } }],
+      },
+      {
+        $set: {
+          riderRating: numericRating,
+          riderReview: reviewText,
+        },
+      },
+      { new: true }
+    );
 
-    if (!order)
-      return res.status(400).json({ success: false, error: "Invalid or undelivered order for this rider" });
-
-    if (order.riderRating !== undefined && order.riderRating !== null) {
-      return res.status(400).json({
+    if (!order) {
+      const existingOrder = await Order.findOne({ orderId, customerId: userId, riderId }).lean();
+      if (!existingOrder || existingOrder.status !== "delivered") {
+        return res.status(400).json({ success: false, error: "Invalid or undelivered order for this rider" });
+      }
+      return res.status(409).json({
         success: false,
         error: "You have already rated this rider for this order",
       });
@@ -758,7 +778,7 @@ exports.rateRider = async (req, res, next) => {
       customerId: userId,
       orderId,
       rating: numericRating,
-      feedback: typeof review === 'string' ? review : '',
+      feedback: reviewText,
       createdAt: new Date(),
     });
 
@@ -773,13 +793,9 @@ exports.rateRider = async (req, res, next) => {
       orderId,
       riderId,
       rating: numericRating,
-      review: typeof review === 'string' ? review : '',
+      review: reviewText,
     });
     await customer.save();
-
-    order.riderRating = numericRating;
-    order.riderReview = typeof review === 'string' ? review : '';
-    await order.save();
 
     res.json({
       success: true,

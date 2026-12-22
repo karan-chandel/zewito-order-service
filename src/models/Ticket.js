@@ -74,6 +74,9 @@ const ticketSchema = new mongoose.Schema({
       'technical_issue',
       'account_issue',
       'refund_request',
+      'general_inquiry',
+      'feedback',
+      'emergency',
       'other'
     ],
     required: true
@@ -142,8 +145,8 @@ const ticketSchema = new mongoose.Schema({
   
   // NEW: Missing fields that are referenced in your routes
   closedBy: { 
-    type: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-    role: { type: String, enum: ['customer', 'admin','support'] }
+    id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    role: { type: String, enum: ['customer', 'admin', 'support'] }
   },
   
   isArchived: { 
@@ -191,14 +194,16 @@ const ticketSchema = new mongoose.Schema({
   
 
   // Audit log
-  auditLog: [{
-    action: String,
-    adminId: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
-    adminName: String,
-    details: mongoose.Schema.Types.Mixed,
-    timestamp: { type: Date, default: Date.now }
-  }],
-  default: [],
+  auditLog: {
+    type: [{
+      action: String,
+      adminId: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+      adminName: String,
+      details: mongoose.Schema.Types.Mixed,
+      timestamp: { type: Date, default: Date.now }
+    }],
+    default: []
+  },
   // Response tracking
   responses: [{
     adminId: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },

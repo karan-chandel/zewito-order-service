@@ -10,27 +10,29 @@ async function createNotification(data) {
         const { userId, title, message, type, priority = 'medium' } = data;
         const notificationPayload = data.data || data.notificationData || {};
         
-        // User model detect karo
-        let userModel = 'User';
-        
-        const customer = await Customer.findById(userId);
-        if (customer) {
-            userModel = 'Customer';
-        } else {
-            const rider = await Rider.findById(userId);
-            if (rider) {
-                userModel = 'Rider';
-            } else {
-                const restaurantUser = await RestaurantUser.findById(userId);
-                if (restaurantUser) {
-                    userModel = 'RestaurantUser';
-                } else {
-                    const admin = await Admin.findById(userId);
-                    if (admin) {
-                        userModel = 'Admin';
-                    }
-                }
-            } 
+        // User model detect karo (honor explicit caller hint first)
+        let userModel = data.userModel || 'User';
+
+        if (!data.userModel) {
+          const customer = await Customer.findById(userId);
+          if (customer) {
+              userModel = 'Customer';
+          } else {
+              const rider = await Rider.findById(userId);
+              if (rider) {
+                  userModel = 'Rider';
+              } else {
+                  const restaurantUser = await RestaurantUser.findById(userId);
+                  if (restaurantUser) {
+                      userModel = 'RestaurantUser';
+                  } else {
+                      const admin = await Admin.findById(userId);
+                      if (admin) {
+                          userModel = 'Admin';
+                      }
+                  }
+              } 
+          }
         }
         
         // Notification create karo

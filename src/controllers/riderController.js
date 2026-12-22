@@ -765,6 +765,7 @@ exports.acceptOrder = async (req, res, next) => {
     }
 
     // Atomic conditional update prevents concurrent double-accept race conditions
+    const assignedAt = new Date();
     const order = await Order.findOneAndUpdate(
       {
         _id: existingOrder._id,
@@ -775,7 +776,7 @@ exports.acceptOrder = async (req, res, next) => {
         $set: {
           riderId: rider._id,
           status: 'assigned_to_rider',
-          'deliveryInfo.assignedAt': new Date(),
+          'deliveryInfo.assignedAt': assignedAt,
           'deliveryInfo.estimatedDeliveryTime': estimatedDeliveryTime,
           'deliveryInfo.riderEarnings': effectiveEarnings,
           'deliveryInfo.distance': persistedDistance,
@@ -783,6 +784,13 @@ exports.acceptOrder = async (req, res, next) => {
           'deliveryInfo.pickupOtpGeneratedAt': pickupOtpGeneratedAt,
           'deliveryInfo.pickupOtpVerified': false,
           'deliveryInfo.pickupOtpVerifiedAt': null
+        },
+        $push: {
+          statusHistory: {
+            status: 'assigned_to_rider',
+            timestamp: assignedAt,
+            updatedBy: rider._id
+          }
         }
       },
       { new: true }

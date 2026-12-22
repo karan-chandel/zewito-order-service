@@ -155,18 +155,17 @@ app.use(`/api/${API_VERSION}/notifications`, require('./src/routes/customer/noti
 
 // ==================== STANDALONE AUTH COMPATIBILITY LAYER ====================
 // Note: When calling through API Gateway, /api/v1/auth is routed directly to zewito-auth-service (Port 5052).
+// Mount specific role sub-paths BEFORE generic /auth to prevent rider/auth from shadowing restaurant/auth.
+app.use(`/api/${API_VERSION}/auth/restaurant`, require('./src/routes/restaurant/auth'));
+app.use(`/api/${API_VERSION}/restaurant/auth`, require('./src/routes/restaurant/auth'));
+app.use(`/api/${API_VERSION}/register/restaurant`, require('./src/routes/restaurant/auth'));
+app.use(`/api/${API_VERSION}/auth/rider`, require('./src/routes/rider/auth'));
+app.use(`/api/${API_VERSION}/register/rider`, require('./src/routes/rider/auth'));
 app.use(`/api/${API_VERSION}/auth`, require('./src/routes/customer/auth'));
 app.use(`/api/${API_VERSION}/customer`, require('./src/routes/customer/auth'));
 app.use(`/api/customer`, require('./src/routes/customer/auth'));
 app.use(`/api/${API_VERSION}/user`, require('./src/routes/customer/auth'));
 app.use(`/api/user`, require('./src/routes/customer/auth'));
-app.use(`/api/${API_VERSION}/auth`, require('./src/routes/rider/auth'));
-app.use(`/api/${API_VERSION}/auth`, require('./src/routes/restaurant/auth'));
-app.use(`/api/${API_VERSION}/auth/restaurant`, require('./src/routes/restaurant/auth'));
-app.use(`/api/${API_VERSION}/restaurant/auth`, require('./src/routes/restaurant/auth'));
-app.use(`/api/${API_VERSION}/auth/rider`, require('./src/routes/rider/auth'));
-app.use(`/api/${API_VERSION}/register`, require('./src/routes/rider/auth'));
-app.use(`/api/${API_VERSION}/register`, require('./src/routes/restaurant/auth'));
 
 // ==================== DECOUPLED SERVICES (ADMIN / CATALOG / LOGISTICS) ====================
 // 🛡️ Admin & Support domain (/admin, /super-admin, /tickets, /contact-us) -> zewito-admin-service (Port 5053)

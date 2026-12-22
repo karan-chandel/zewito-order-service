@@ -299,7 +299,6 @@ router.post( "/:ticketId/message",
       }
 
       delete req.body.attachments;
- ticket.attachments = undefined;
       
       const attachments = [];
       if (req.files && req.files.length) {
@@ -518,12 +517,15 @@ router.post("/:ticketId/reopen", auth, async (req, res, next) => {
     }
     
     // Check time limit (within 7 days)
-    const daysSinceResolved = (new Date() - ticket.resolvedAt) / (1000 * 60 * 60 * 24);
-    if (daysSinceResolved > 7) {
-      return res.status(400).json({
-        success: false,
-        error: 'Tickets can only be reopened within 7 days of resolution'
-      });
+    const referenceDate = ticket.resolvedAt || ticket.closedAt || ticket.updatedAt;
+    if (referenceDate) {
+      const daysSinceResolved = (Date.now() - new Date(referenceDate).getTime()) / (1000 * 60 * 60 * 24);
+      if (Number.isFinite(daysSinceResolved) && daysSinceResolved > 7) {
+        return res.status(400).json({
+          success: false,
+          error: 'Tickets can only be reopened within 7 days of resolution'
+        });
+      }
     }
     
     ticket.status = 'open';

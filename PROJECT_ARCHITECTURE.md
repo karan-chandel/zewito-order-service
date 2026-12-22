@@ -11,13 +11,13 @@
 
 > ⚠️ **NOTE ON HISTORICAL SECTIONS BELOW**: Some middle sections of this blueprint retain legacy monolith examples (`food-delivery-CBE`, port `5000`, Twilio, flat `controllers/`/`routes/`). For the live, modularized `FoodBE/src/` implementation, see [FoodBE/README.md](./README.md), [FoodBE/memory.md](./memory.md), and [FoodBE/docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
-> ⚠️ **MICROSERVICES TOPOLOGY NOTICE (6-Service Decoupled Architecture):**  
-> This repository is the **Pure Order Service** (`zewito-order-service`) responsible strictly for Order State Machines, Razorpay Payments, Socket.io Dispatch Rooms, and Live Telemetry Bridges.  
+> ⚠️ **MICROSERVICES TOPOLOGY NOTICE (6-Service + Gateway Architecture):**  
+> This repository is the **Core Order Service** (`zewito-order-service`) responsible strictly for Order State Machines, COD-Only Checkout & Whole-Rupee Rounding (`6 km` max radius, `route.polyline`), Pickup OTP Handover, Socket.io Dispatch Rooms, and Live Telemetry Bridges.  
 > The remaining domains are decoupled into dedicated independent microservices:
 > 1. **Catalog Domain:** [`zewito-catalog-service`](https://github.com/karan-chandel/zewito-catalog-service.git) (Port 4001 - Menus, Restaurants, Carts, Coupons)  
 > 2. **Auth & Identity Domain:** [`zewito-auth-service`](https://github.com/karan-chandel/zewito-auth-service.git) (Port 5052 - Central IAM, Refresh Tokens, TRAI DLT Compliant SMSCloud Gateway)  
 > 3. **Rider Domain:** [`zewito-rider-service`](https://github.com/karan-chandel/zewito-rider-service.git) (Port 5054 - Rider Profile, KYC Onboarding, Availability & Live Tracking)  
-> 4. **Logistics & Tracking Domain:** [`zewito-logistics-service`](https://github.com/karan-chandel/zewito-logistics-service.git) (Port 5051 - High-frequency Redis Geospatial Geopings, Nearby Riders, Double-Entry Payouts)  
+> 4. **Logistics & Tracking Domain:** [`zewito-logistics-service`](https://github.com/karan-chandel/zewito-logistics-service.git) (Port 5051 - High-frequency Redis Geospatial Geopings, Nearby Riders, Double-Entry Payouts & `CodCashLedger`)  
 > 5. **Admin & Governance Domain:** [`zewito-admin-service`](https://github.com/karan-chandel/zewito-admin-service.git) (Port 5053 - Support Tickets, Staff Audits, KYC Approvals)  
 > 6. **API Gateway:** `zewito-api-gateway` (Port 8000 - Dynamic CORS, Unified Routing, WebSocket Proxy)
 

@@ -89,6 +89,17 @@ exports.submitContactUsWithAttachment = async (req, res, next) => {
       });
     }
 
+    // Phone validation
+    if (String(phone).trim().length < 10) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid phone number'
+      });
+    }
+
     // Create contact us record
     const contactUsData = {
       name: name.trim(),
@@ -108,6 +119,10 @@ exports.submitContactUsWithAttachment = async (req, res, next) => {
           contactUsData.attachment = uploadRes.secure_url;
         } catch (err) {
           console.error("ContactUs attachment upload error:", err);
+          return res.status(502).json({
+            success: false,
+            error: "Failed to upload attachment. Please try again."
+          });
         }
       } else if (req.file.filename) {
         contactUsData.attachment = `/uploads/menu-items/${req.file.filename}`;
@@ -179,29 +194,34 @@ exports.getAllContactUs = async (req, res, next) => {
       filter.category = category;
     }
 
-    const sortOptions = {};
-    sortOptions[sortBy] = sortOrder === 'asc' ? 1 : -1;
+    const ALLOWED_SORT_FIELDS = new Set(['createdAt', 'updatedAt', 'status', 'category', 'name']);
+    const safeSortBy = ALLOWED_SORT_FIELDS.has(sortBy) ? sortBy : 'createdAt';
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
 
-    const skip = (page - 1) * limit;
+    const sortOptions = {};
+    sortOptions[safeSortBy] = sortOrder === 'asc' ? 1 : -1;
+
+    const skip = (pageNum - 1) * limitNum;
 
     const messages = await ContactUs.find(filter)
       .sort(sortOptions)
       .skip(skip)
-      .limit(parseInt(limit));
+      .limit(limitNum);
 
     const total = await ContactUs.countDocuments(filter);
-    const totalPages = Math.ceil(total / limit);
+    const totalPages = Math.ceil(total / limitNum) || 1;
 
     res.json({
       success: true,
       data: messages,
       pagination: {
-        currentPage: parseInt(page),
+        currentPage: pageNum,
         totalPages,
         totalMessages: total,
-        hasNext: page < totalPages,
-        hasPrev: page > 1,
-        limit: parseInt(limit)
+        hasNext: pageNum < totalPages,
+        hasPrev: pageNum > 1,
+        limit: limitNum
       }
     });
 
@@ -302,10 +322,11 @@ exports.deleteContactUs = async (req, res, next) => {
       });
     }
 
-    // Delete attachment if exists
-    if (contactUs.attachment) {
-      const filePath = path.join(__dirname, '..', '..', contactUs.attachment);
-      if (fs.existsSync(filePath)) {
+    // Delete local attachment if stored under /uploads/ (skip remote Cloudinary URLs)
+    if (contactUs.attachment && contactUs.attachment.startsWith('/uploads/')) {
+      const uploadsRoot = path.resolve(__dirname, '..', '..', 'uploads');
+      const filePath = path.resolve(__dirname, '..', '..', contactUs.attachment.replace(/^\/+/, ''));
+      if (filePath.startsWith(uploadsRoot) && fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
       }
     }

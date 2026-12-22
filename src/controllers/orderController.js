@@ -1215,7 +1215,7 @@ exports.updateOrderStatus = async (req, res, next) => {
 
     // Release claimed coupon/offer usage count when transitioning into cancelled
     if (statusChanged && status === 'cancelled') {
-      releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
+      await releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
     }
 
     // 🛵 Sync rider status & payout when order reaches terminal state (delivered or cancelled)
@@ -1467,7 +1467,7 @@ exports.cancelOrder = async (req, res, next) => {
     }
 
     // Release claimed coupon/offer usage count on cancellation
-    releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
+    await releaseClaimedCoupon(order.appliedOfferId || order.coupon?.couponId);
 
     // 🛵 Release assigned rider if order is cancelled by customer (without penalizing rider cancellation metrics)
     if (order.riderId) {
@@ -1551,21 +1551,21 @@ exports.assignRider = async (req, res, next) => {
       return res.status(400).json({ success: false, error: "Valid riderId is required" });
     }
 
-    const order = await Order.findOne(getOrderQuery(orderId)).select('+deliveryInfo.pickupOtp');
-    if (!order) return res.status(404).json({ success: false, error: "Order not found" });
+    const existingOrder = await Order.findOne(getOrderQuery(orderId)).select('+deliveryInfo.pickupOtp');
+    if (!existingOrder) return res.status(404).json({ success: false, error: "Order not found" });
 
     const resolvedResId = await resolveRestaurantIdForUser(req.user);
-    if (!resolvedResId || order.restaurantId.toString() !== resolvedResId)
+    if (!resolvedResId || existingOrder.restaurantId.toString() !== resolvedResId)
       return res.status(403).json({ success: false, error: "Not allowed" });
 
-    if (['delivered', 'cancelled'].includes(order.status)) {
+    if (['delivered', 'cancelled'].includes(existingOrder.status)) {
       return res.status(400).json({ success: false, error: "Cannot assign rider to a delivered or cancelled order" });
     }
 
     // Atomically claim rider availability to prevent double-assignment race conditions
     const rider = await Rider.findOneAndUpdate(
       { _id: riderId, isAvailable: true },
-      { $set: { isAvailable: false, currentOrder: order._id } },
+      { $set: { isAvailable: false, currentOrder: existingOrder._id } },
       { new: true }
     );
     if (!rider) {
@@ -1573,9 +1573,49 @@ exports.assignRider = async (req, res, next) => {
     }
 
     // Free previously assigned rider if reassigned
-    const previousRiderId = order.riderId && order.riderId.toString() !== riderId.toString()
-      ? order.riderId
+    const previousRiderId = existingOrder.riderId && existingOrder.riderId.toString() !== riderId.toString()
+      ? existingOrder.riderId
       : null;
+
+    const assignedAt = new Date();
+    const pickupOtp = ensureOrderPickupOtp(existingOrder);
+    const pickupOtpGeneratedAt = existingOrder.deliveryInfo?.pickupOtpGeneratedAt || assignedAt;
+
+    // Atomically update the order only if it is still assignable
+    const order = await Order.findOneAndUpdate(
+      {
+        _id: existingOrder._id,
+        status: { $nin: ['delivered', 'cancelled'] },
+      },
+      {
+        $set: {
+          riderId,
+          status: 'assigned_to_rider',
+          'deliveryInfo.assignedAt': assignedAt,
+          'deliveryInfo.pickupOtp': pickupOtp,
+          'deliveryInfo.pickupOtpGeneratedAt': pickupOtpGeneratedAt,
+        },
+        $push: {
+          statusHistory: {
+            status: 'assigned_to_rider',
+            timestamp: assignedAt,
+            updatedBy: req.user._id,
+          },
+        },
+      },
+      { new: true }
+    ).select('+deliveryInfo.pickupOtp');
+
+    if (!order) {
+      await Rider.findByIdAndUpdate(riderId, {
+        $set: { isAvailable: true, currentOrder: null }
+      }).catch(() => {});
+      return res.status(409).json({
+        success: false,
+        error: "Order is no longer available for rider assignment"
+      });
+    }
+
     if (previousRiderId) {
       await Promise.all([
         Rider.findByIdAndUpdate(previousRiderId, {
@@ -1587,20 +1627,6 @@ exports.assignRider = async (req, res, next) => {
         }).catch(() => {}),
       ]);
     }
-
-    order.riderId = riderId;
-    order.status = 'assigned_to_rider';
-    order.statusHistory.push({
-      status: 'assigned_to_rider',
-      timestamp: new Date(),
-      updatedBy: req.user._id
-    });
-
-    order.deliveryInfo = order.deliveryInfo || {};
-    order.deliveryInfo.assignedAt = new Date();
-    const pickupOtp = ensureOrderPickupOtp(order);
-
-    await order.save();
 
     await riderClient.syncRiderStats(riderId, {
       isAvailable: false,
@@ -1875,6 +1901,9 @@ exports.addOrderReview = async (req, res, next) => {
       return res.status(400).json({ success: false, error: "Can only review delivered orders" });
 
     let numericRestRating;
+    const reviewUpdate = {};
+    const atomicFilter = { _id: order._id, status: 'delivered' };
+
     if (restaurantRating !== undefined) {
       numericRestRating = Number(restaurantRating);
       if (!Number.isFinite(numericRestRating) || numericRestRating < 1 || numericRestRating > 5) {
@@ -1883,8 +1912,9 @@ exports.addOrderReview = async (req, res, next) => {
       if (order.restaurantRating !== undefined && order.restaurantRating !== null) {
         return res.status(409).json({ success: false, error: "Restaurant already reviewed for this order" });
       }
-      order.restaurantRating = numericRestRating;
-      order.restaurantReview = typeof restaurantReview === 'string' ? restaurantReview : "";
+      atomicFilter.restaurantRating = null;
+      reviewUpdate.restaurantRating = numericRestRating;
+      reviewUpdate.restaurantReview = typeof restaurantReview === 'string' ? restaurantReview : "";
     }
 
     let numericRiderRating;
@@ -1896,11 +1926,25 @@ exports.addOrderReview = async (req, res, next) => {
       if (order.riderRating !== undefined && order.riderRating !== null) {
         return res.status(409).json({ success: false, error: "Rider already reviewed for this order" });
       }
-      order.riderRating = numericRiderRating;
-      order.riderReview = typeof riderReview === 'string' ? riderReview : "";
+      atomicFilter.riderRating = null;
+      reviewUpdate.riderRating = numericRiderRating;
+      reviewUpdate.riderReview = typeof riderReview === 'string' ? riderReview : "";
     }
 
-    await order.save();
+    if (Object.keys(reviewUpdate).length > 0) {
+      const updatedOrder = await Order.findOneAndUpdate(
+        atomicFilter,
+        { $set: reviewUpdate },
+        { new: true }
+      );
+      if (!updatedOrder) {
+        return res.status(409).json({ success: false, error: "Order has already been reviewed" });
+      }
+      order.restaurantRating = updatedOrder.restaurantRating;
+      order.restaurantReview = updatedOrder.restaurantReview;
+      order.riderRating = updatedOrder.riderRating;
+      order.riderReview = updatedOrder.riderReview;
+    }
 
     if (numericRestRating !== undefined) {
       catalogClient.syncRestaurantReview(order.restaurantId, {

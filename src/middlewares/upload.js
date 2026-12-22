@@ -73,6 +73,10 @@ const handleUploadErrors = (err, req, res, next) => {
         error: "Too many files"
       });
     }
+    return res.status(400).json({
+      success: false,
+      error: err.message || "File upload error"
+    });
   } else if (err) {
     return res.status(400).json({
       success: false,
