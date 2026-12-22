@@ -1,6 +1,10 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { calculateOrderTotals, buildRoute } = require("../src/services/orderPricingService");
+const {
+  calculateOrderTotals,
+  buildRoute,
+  normalizeOrderBillDetails,
+} = require("../src/services/orderPricingService");
 const { getPeakHourBonus, calculateDeliveryEarnings } = require("../src/utils/deliveryUtils");
 const { isValidCoord, validateDeliveryServiceability } = require("../src/utils/deliveryFeePolicy");
 
@@ -104,4 +108,80 @@ test("calculateDeliveryEarnings never shrinks below base ₹25 for valid distanc
   assert.ok(calculateDeliveryEarnings(1.2, 0) >= 25);
   assert.ok(calculateDeliveryEarnings(6.0, 0) >= 50);
   assert.ok(calculateDeliveryEarnings(12.0, 0) >= 123); // 103 distance + 20 long distance bonus
+});
+
+test("calculateOrderTotals preserves FLAT configuredDeliveryFee subsidy and uses authoritative pricingSummary", () => {
+  const flatTotals = calculateOrderTotals({
+    subtotal: 250,
+    discountApplied: 0,
+    distanceKm: 3.0,
+    restaurantSnapshot: {
+      deliveryPricingMode: "FLAT",
+      configuredDeliveryFee: 50,
+      deliveryFee: 0, // overwritten customer fee from snapshot must not wipe base fee
+      minOrderForFreeDelivery: 199,
+      freeDeliveryEnabled: true,
+      deliverySubsidyBearer: "PLATFORM",
+      taxRate: 5,
+    },
+  });
+  assert.equal(flatTotals.deliveryFee, 0);
+  assert.equal(flatTotals.deliveryPricing.baseDeliveryFee, 50);
+  assert.equal(flatTotals.deliveryPricing.subsidyAmount, 50);
+  assert.equal(flatTotals.deliveryPricing.subsidyBearer, "PLATFORM");
+  assert.equal(flatTotals.deliveryPricing.freeDeliveryApplied, true);
+  assert.equal(flatTotals.finalAmount, 263);
+
+  const authSummaryTotals = calculateOrderTotals({
+    subtotal: 160,
+    discountApplied: 20,
+    distanceKm: 3.2,
+    restaurantSnapshot: { taxRate: 5 },
+    pricingSummary: {
+      subtotal: 160,
+      discount: 20,
+      taxableAmount: 140,
+      taxRate: 5,
+      tax: 7,
+      deliveryFee: 30,
+      rawTotal: 177,
+      roundOff: 0,
+      finalAmount: 177,
+      deliveryPricing: {
+        pricingMode: "DISTANCE_SLAB",
+        distanceKm: 3.2,
+        baseDeliveryFee: 30,
+        customerDeliveryFee: 30,
+        subsidyAmount: 0,
+        subsidyBearer: "NONE",
+        freeDeliveryThreshold: 199,
+        freeDeliveryApplied: false,
+      },
+    },
+  });
+  assert.equal(authSummaryTotals.tax, 7);
+  assert.equal(authSummaryTotals.deliveryFee, 30);
+  assert.equal(authSummaryTotals.finalAmount, 177);
+});
+
+test("normalizeOrderBillDetails builds consistent summary for trackOrder/getOrderById and legacy orders", () => {
+  const legacyOrder = {
+    orderId: "ORDLEGACY1",
+    subtotal: 160,
+    deliveryFee: 30,
+    tax: 8,
+    finalAmount: 198,
+    coupon: { code: "SAVE20", discountAmount: 20 },
+    deliveryInfo: { distance: 3.1, riderEarnings: 35 },
+    items: [{ name: "Pasta", price: 80, quantity: 2, isFreebie: false }],
+  };
+  const summary = normalizeOrderBillDetails(legacyOrder);
+  assert.equal(legacyOrder.couponDiscount, 20);
+  assert.equal(legacyOrder.taxableAmount, 140);
+  assert.equal(legacyOrder.rawTotal, 178);
+  assert.equal(legacyOrder.roundOff, 20);
+  assert.equal(summary.couponDiscount, 20);
+  assert.equal(summary.finalAmount, 198);
+  assert.equal(summary.deliveryPricing.distanceKm, 3.1);
+  assert.equal(summary.deliveryPricing.actualDeliveryCost, 35);
 });

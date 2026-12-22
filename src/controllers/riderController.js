@@ -686,6 +686,16 @@ exports.acceptOrder = async (req, res, next) => {
     }
 
     const { deliveryDistance, estimatedEarnings } = computeOrderDistanceAndEarnings(existingOrder);
+    const persistedDistance =
+      deliveryDistance > 0
+        ? deliveryDistance
+        : Number(existingOrder.deliveryInfo?.distance) > 0
+          ? Number(existingOrder.deliveryInfo.distance)
+          : 0;
+    const effectiveEarnings =
+      persistedDistance > 0 && deliveryDistance <= 0
+        ? calculateDeliveryEarnings(persistedDistance, existingOrder.finalAmount)
+        : estimatedEarnings;
     const estimatedDeliveryTime = new Date(Date.now() + 30 * 60 * 1000);
     const pickupOtp = existingOrder.deliveryInfo?.pickupOtp || generatePickupOtp();
     const pickupOtpGeneratedAt = existingOrder.deliveryInfo?.pickupOtpGeneratedAt || new Date();
@@ -767,8 +777,8 @@ exports.acceptOrder = async (req, res, next) => {
           status: 'assigned_to_rider',
           'deliveryInfo.assignedAt': new Date(),
           'deliveryInfo.estimatedDeliveryTime': estimatedDeliveryTime,
-          'deliveryInfo.riderEarnings': estimatedEarnings,
-          'deliveryInfo.distance': deliveryDistance,
+          'deliveryInfo.riderEarnings': effectiveEarnings,
+          'deliveryInfo.distance': persistedDistance,
           'deliveryInfo.pickupOtp': pickupOtp,
           'deliveryInfo.pickupOtpGeneratedAt': pickupOtpGeneratedAt,
           'deliveryInfo.pickupOtpVerified': false,
@@ -843,8 +853,8 @@ exports.acceptOrder = async (req, res, next) => {
 
     const orderWithEarnings = stripPickupOtp({
       ...order.toObject(),
-      deliveryDistance: Math.round(deliveryDistance * 100) / 100,
-      estimatedEarnings: estimatedEarnings
+      deliveryDistance: Math.round(persistedDistance * 100) / 100,
+      estimatedEarnings: effectiveEarnings
     });
 
     res.json({

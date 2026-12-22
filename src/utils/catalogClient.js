@@ -564,6 +564,7 @@ const localValidateCart = async ({
     nameSnapshot: restaurant.name,
     deliveryPricingMode: restaurant.deliveryPricingMode || "DISTANCE_SLAB",
     deliveryRadius: resolveMaxDeliveryRadiusKm(restaurant),
+    configuredDeliveryFee: Math.max(0, Math.round(Number(restaurant.deliveryFee || 0))),
     deliveryFee: deliveryPricing.customerDeliveryFee,
     baseDeliveryFee: deliveryPricing.baseDeliveryFee,
     deliverySubsidyAmount: deliveryPricing.subsidyAmount,

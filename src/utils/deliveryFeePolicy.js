@@ -127,16 +127,18 @@ function computeCustomerDeliveryFee({ subtotal = 0, distanceKm = null, restauran
     Number(distanceKm) >= 0;
   const effectiveDistance = hasValidDistance ? round2(Number(distanceKm)) : null;
 
+  const configuredFlatFee = Math.max(
+    0,
+    Math.round(Number(restaurant?.configuredDeliveryFee ?? restaurant?.deliveryFee ?? 0))
+  );
+
   let baseDeliveryFee = 0;
   if (pricingMode === "FLAT") {
-    baseDeliveryFee = Math.max(0, Math.round(Number(restaurant?.deliveryFee || 0)));
+    baseDeliveryFee = configuredFlatFee;
   } else if (hasValidDistance) {
     baseDeliveryFee = getCustomerDistanceSlabFee(effectiveDistance);
   } else {
-    baseDeliveryFee =
-      Number(restaurant?.deliveryFee || 0) > 0
-        ? Math.round(Number(restaurant.deliveryFee))
-        : 20;
+    baseDeliveryFee = configuredFlatFee > 0 ? configuredFlatFee : 20;
   }
 
   const configuredThreshold =

@@ -42,6 +42,7 @@ const {
   buildRoute,
   buildOrderItems,
   calculateOrderTotals,
+  normalizeOrderBillDetails,
   claimCouponAndBuildOfferSnapshot,
   releaseClaimedCoupon,
 } = require('../services/orderPricingService');
@@ -295,6 +296,7 @@ exports.createOrder = async (req, res, next) => {
       discountApplied,
       restaurantSnapshot,
       distanceKm: initialDistanceKm,
+      pricingSummary: validationResult.pricingSummary || null,
     });
 
     // ── 3. Atomic Offer-Guard Lock + Coupon Claim + Immutable Order Persistence ─
@@ -551,7 +553,7 @@ exports.createOrder = async (req, res, next) => {
 
     const populatedOrder = await Order.findById(order._id)
       .populate("customerId", "name phone")
-      .populate("restaurantId", "name address phone");
+      .populate("restaurantId", "name address contact images coordinates");
 
     const restaurantDisplayName = restaurantSnapshot.nameSnapshot || populatedOrder?.restaurantId?.name || "Restaurant";
 
@@ -645,29 +647,16 @@ exports.createOrder = async (req, res, next) => {
     if (builtRoute) {
       orderData.route = builtRoute;
     }
+    const orderSummary = normalizeOrderBillDetails(orderData);
+    if (freebieItem) {
+      orderSummary.freebieItem = freebieItem;
+    }
 
     res.status(201).json({
       success: true,
       message: `Order placed successfully at ${restaurantDisplayName}`,
       data: orderData,
-      summary: {
-        subtotal,
-        deliveryFee,
-        taxableAmount,
-        taxRate,
-        tax,
-        rawTotal,
-        roundOff,
-        couponDiscount: discount || 0,
-        freebieItem: freebieItem || null,
-        offerSnapshot: offerSnapshot || null,
-        finalAmount,
-        deliveryPricing,
-        estimatedDelivery,
-        estimatedDeliveryMinutes: orderData.estimatedDeliveryMinutes,
-        orderConfirmedAt: orderData.orderConfirmedAt,
-        orderId: order.orderId,
-      },
+      summary: orderSummary,
     });
   } catch (err) {
     console.error("❌ Order error:", err);
@@ -820,6 +809,7 @@ exports.getMyOrders = async (req, res, next) => {
 
       orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
       enrichOrderTiming(orderObj);
+      normalizeOrderBillDetails(orderObj);
       if (req.user.role === 'restaurant') {
         orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
       } else {
@@ -995,6 +985,7 @@ async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = f
 
   orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
   enrichOrderTiming(orderObj);
+  const billSummary = normalizeOrderBillDetails(orderObj);
   if (req.user.role === "restaurant") {
     orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
   } else {
@@ -1005,6 +996,7 @@ async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = f
     success: true,
     ...(message ? { message } : {}),
     data: orderObj,
+    summary: billSummary,
   });
 }
 

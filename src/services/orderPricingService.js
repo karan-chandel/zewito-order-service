@@ -156,7 +156,13 @@ function buildOrderItems(verifiedItems = [], freebieItem = null) {
   return orderItems;
 }
 
-function calculateOrderTotals({ subtotal, discountApplied, restaurantSnapshot = {}, distanceKm = null }) {
+function calculateOrderTotals({
+  subtotal,
+  discountApplied,
+  restaurantSnapshot = {},
+  distanceKm = null,
+  pricingSummary = null,
+}) {
   const effectiveDistance =
     distanceKm !== undefined && distanceKm !== null
       ? Number(distanceKm)
@@ -164,23 +170,47 @@ function calculateOrderTotals({ subtotal, discountApplied, restaurantSnapshot = 
         ? Number(restaurantSnapshot.distanceKm)
         : null;
 
-  const deliveryPricing = computeCustomerDeliveryFee({
-    subtotal,
-    distanceKm: effectiveDistance,
-    restaurant: restaurantSnapshot,
-  });
+  const hasAuthoritativePricing =
+    pricingSummary &&
+    typeof pricingSummary === "object" &&
+    Number.isFinite(Number(pricingSummary.finalAmount)) &&
+    pricingSummary.deliveryPricing &&
+    (effectiveDistance === null ||
+      pricingSummary.deliveryPricing.distanceKm === null ||
+      Math.abs(Number(pricingSummary.deliveryPricing.distanceKm) - Number(effectiveDistance)) <= 0.05);
 
-  const taxRate =
-    restaurantSnapshot.taxRate !== undefined && restaurantSnapshot.taxRate !== null
+  const deliveryPricing = hasAuthoritativePricing
+    ? { ...pricingSummary.deliveryPricing }
+    : computeCustomerDeliveryFee({
+        subtotal,
+        distanceKm: effectiveDistance,
+        restaurant: restaurantSnapshot,
+      });
+
+  const taxRate = hasAuthoritativePricing
+    ? Number(pricingSummary.taxRate ?? restaurantSnapshot.taxRate ?? 5)
+    : restaurantSnapshot.taxRate !== undefined && restaurantSnapshot.taxRate !== null
       ? Number(restaurantSnapshot.taxRate)
       : 5;
 
-  const billTotals = calculateRoundedBillTotals({
-    subtotal,
-    discountApplied,
-    customerDeliveryFee: deliveryPricing.customerDeliveryFee,
-    taxRate,
-  });
+  const billTotals = hasAuthoritativePricing
+    ? {
+        subtotal: roundCurrency(pricingSummary.subtotal ?? subtotal),
+        discount: roundCurrency(pricingSummary.discount ?? discountApplied),
+        taxableAmount: roundCurrency(pricingSummary.taxableAmount),
+        taxRate,
+        tax: roundCurrency(pricingSummary.tax),
+        deliveryFee: roundCurrency(pricingSummary.deliveryFee ?? deliveryPricing.customerDeliveryFee),
+        rawTotal: roundCurrency(pricingSummary.rawTotal),
+        roundOff: roundCurrency(pricingSummary.roundOff),
+        finalAmount: Number(pricingSummary.finalAmount),
+      }
+    : calculateRoundedBillTotals({
+        subtotal,
+        discountApplied,
+        customerDeliveryFee: deliveryPricing.customerDeliveryFee,
+        taxRate,
+      });
 
   const payoutDistanceKm =
     effectiveDistance !== null && Number.isFinite(effectiveDistance) && effectiveDistance > 0
@@ -202,6 +232,99 @@ function calculateOrderTotals({ subtotal, discountApplied, restaurantSnapshot = 
       ...deliveryPricing,
       actualDeliveryCost: estimatedRiderEarnings,
     },
+  };
+}
+
+/**
+ * Normalizes bill fields on an Order JSON object and builds a canonical `summary`
+ * matching `POST /orders` across `my-orders`, `/:orderId`, and `/track/:orderId`.
+ */
+function normalizeOrderBillDetails(orderObj) {
+  if (!orderObj || typeof orderObj !== "object") return null;
+
+  const subtotal = roundCurrency(orderObj.subtotal ?? 0);
+  const couponDiscount = roundCurrency(
+    orderObj.couponDiscount ??
+      orderObj.discount ??
+      orderObj.coupon?.discountAmount ??
+      orderObj.offerSnapshot?.discountAmount ??
+      0
+  );
+  const deliveryFee = roundCurrency(
+    orderObj.deliveryFee ?? orderObj.deliveryInfo?.deliveryFee ?? 0
+  );
+  const taxableAmount =
+    orderObj.taxableAmount !== undefined && orderObj.taxableAmount !== null
+      ? roundCurrency(orderObj.taxableAmount)
+      : roundCurrency(Math.max(0, subtotal - couponDiscount));
+  const taxRate =
+    orderObj.taxRate !== undefined && orderObj.taxRate !== null
+      ? Number(orderObj.taxRate)
+      : 5;
+  const tax = roundCurrency(orderObj.tax ?? 0);
+  const computedRaw = roundCurrency(taxableAmount + deliveryFee + tax);
+  const rawTotal =
+    orderObj.rawTotal !== undefined && orderObj.rawTotal !== null && Number(orderObj.rawTotal) > 0
+      ? roundCurrency(orderObj.rawTotal)
+      : computedRaw;
+  const finalAmount =
+    orderObj.finalAmount !== undefined && orderObj.finalAmount !== null
+      ? roundCurrency(orderObj.finalAmount)
+      : Math.round(rawTotal);
+  const roundOff =
+    orderObj.roundOff !== undefined && orderObj.roundOff !== null && (Number(orderObj.rawTotal) > 0 || Number(orderObj.roundOff) !== 0)
+      ? roundCurrency(orderObj.roundOff)
+      : roundCurrency(finalAmount - rawTotal);
+
+  const freebieItem =
+    Array.isArray(orderObj.items)
+      ? orderObj.items.find((item) => item && item.isFreebie === true) || null
+      : null;
+
+  const normalizedDeliveryPricing = {
+    pricingMode: orderObj.deliveryPricing?.pricingMode || "DISTANCE_SLAB",
+    distanceKm: orderObj.deliveryPricing?.distanceKm ?? orderObj.deliveryInfo?.distance ?? null,
+    baseDeliveryFee: roundCurrency(orderObj.deliveryPricing?.baseDeliveryFee ?? deliveryFee),
+    customerDeliveryFee: roundCurrency(orderObj.deliveryPricing?.customerDeliveryFee ?? deliveryFee),
+    actualDeliveryCost: roundCurrency(
+      orderObj.deliveryPricing?.actualDeliveryCost ?? orderObj.deliveryInfo?.riderEarnings ?? 0
+    ),
+    subsidyAmount: roundCurrency(orderObj.deliveryPricing?.subsidyAmount ?? 0),
+    subsidyBearer: orderObj.deliveryPricing?.subsidyBearer || "NONE",
+    freeDeliveryThreshold: orderObj.deliveryPricing?.freeDeliveryThreshold ?? null,
+    freeDeliveryApplied: Boolean(orderObj.deliveryPricing?.freeDeliveryApplied),
+  };
+
+  orderObj.subtotal = subtotal;
+  orderObj.deliveryFee = deliveryFee;
+  orderObj.couponDiscount = couponDiscount;
+  orderObj.discount = couponDiscount;
+  orderObj.taxableAmount = taxableAmount;
+  orderObj.taxRate = taxRate;
+  orderObj.tax = tax;
+  orderObj.rawTotal = rawTotal;
+  orderObj.roundOff = roundOff;
+  orderObj.finalAmount = finalAmount;
+  orderObj.deliveryPricing = normalizedDeliveryPricing;
+
+  return {
+    subtotal,
+    deliveryFee,
+    taxableAmount,
+    taxRate,
+    tax,
+    rawTotal,
+    roundOff,
+    couponDiscount,
+    discount: couponDiscount,
+    freebieItem: freebieItem || null,
+    offerSnapshot: orderObj.offerSnapshot || null,
+    finalAmount,
+    deliveryPricing: normalizedDeliveryPricing,
+    estimatedDelivery: orderObj.estimatedDelivery || null,
+    estimatedDeliveryMinutes: orderObj.estimatedDeliveryMinutes ?? 30,
+    orderConfirmedAt: orderObj.orderConfirmedAt || null,
+    orderId: orderObj.orderId,
   };
 }
 
@@ -304,6 +427,7 @@ module.exports = {
   buildRoute,
   buildOrderItems,
   calculateOrderTotals,
+  normalizeOrderBillDetails,
   claimCouponAndBuildOfferSnapshot,
   releaseClaimedCoupon,
 };
