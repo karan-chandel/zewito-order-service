@@ -269,15 +269,27 @@ const localValidateCart = async ({
     let unitPrice = menuItem.discountedPrice || menuItem.price;
     let variantSnapshot = null;
 
-    if (item.variantName || item.variantId || (item.variant && item.variant.name)) {
-      const vName = item.variantName || item.variant?.name;
-      const vId = (item.variantId || item.variant?._id || "").toString();
+    const reqVarInput = item.variant ?? item.selectedVariant;
+    const vNameRaw =
+      item.variantName ||
+      (typeof reqVarInput === "string"
+        ? reqVarInput
+        : reqVarInput && typeof reqVarInput === "object"
+          ? reqVarInput.name || reqVarInput.label || reqVarInput.title || ""
+          : "");
+    const vName = String(vNameRaw || "").trim();
+    const vNameLower = vName.toLowerCase();
+    const vId = (item.variantId || (reqVarInput && typeof reqVarInput === "object" ? reqVarInput._id || reqVarInput.id : "") || "").toString();
+
+    if (vName || vId) {
       const dbVariant = menuItem.variants?.find(
-        (v) => (v._id && v._id.toString() === vId) || v.name === vName
+        (v) =>
+          (vId && v._id && v._id.toString() === vId) ||
+          (vNameLower && String(v.name || "").trim().toLowerCase() === vNameLower)
       );
       if (dbVariant) {
-        unitPrice = dbVariant.price;
-        variantSnapshot = { name: dbVariant.name, price: dbVariant.price };
+        unitPrice = Number(dbVariant.price || 0);
+        variantSnapshot = { name: dbVariant.name, price: Number(dbVariant.price || 0) };
       } else {
         return {
           success: true,
@@ -289,12 +301,25 @@ const localValidateCart = async ({
     }
 
     const modifierSnapshots = [];
-    const addonNames = item.addonNames || (Array.isArray(item.addons) ? item.addons.map(a => typeof a === "string" ? a : a.name) : []);
-    if (addonNames && addonNames.length) {
+    const rawAddons = Array.isArray(item.addonNames)
+      ? item.addonNames
+      : Array.isArray(item.selectedAddons)
+        ? item.selectedAddons
+        : Array.isArray(item.addons)
+          ? item.addons
+          : [];
+    const addonNames = rawAddons
+      .map((a) => (typeof a === "string" ? a : a?.name || a?.title || a?.label || ""))
+      .map((s) => String(s).trim())
+      .filter(Boolean);
+    if (addonNames.length) {
       for (const addonName of addonNames) {
+        const addonLower = addonName.toLowerCase();
         let found = null;
         for (const group of menuItem.addonGroups || []) {
-          const match = group.items?.find((i) => i.name === addonName);
+          const match = group.items?.find(
+            (i) => String(i.name || "").trim().toLowerCase() === addonLower
+          );
           if (match) {
             found = match;
             break;
@@ -615,14 +640,34 @@ const validateCart = async ({
   // Normalize items payload for Catalog Service (strip client-tagged freebies; authoritative freebie injected by engine)
   const normalizedItems = (items || [])
     .filter((item) => item && item.isFreebie !== true)
-    .map((item) => ({
-      itemId: item.itemId || item.menuItemId || item._id,
-      quantity: item.quantity,
-      variantName: item.variantName || item.variant?.name || (typeof item.variant === "string" ? item.variant : undefined),
-      variantId: item.variantId || item.variant?._id || item.variant?.id,
-      addonNames: item.addonNames || (Array.isArray(item.addons) ? item.addons.map((a) => (typeof a === "string" ? a : a.name)).filter(Boolean) : []),
-      specialInstructions: item.specialInstructions || "",
-    }));
+    .map((item) => {
+      const varInput = item.variant ?? item.selectedVariant;
+      const resolvedVarName =
+        item.variantName ||
+        (typeof varInput === "string"
+          ? varInput
+          : varInput && typeof varInput === "object"
+            ? varInput.name || varInput.label || varInput.title
+            : undefined);
+      const rawAddonList = Array.isArray(item.addonNames)
+        ? item.addonNames
+        : Array.isArray(item.selectedAddons)
+          ? item.selectedAddons
+          : Array.isArray(item.addons)
+            ? item.addons
+            : [];
+      return {
+        itemId: item.itemId || item.menuItemId || item._id,
+        quantity: item.quantity,
+        variantName: typeof resolvedVarName === "string" ? resolvedVarName.trim() : undefined,
+        variantId: item.variantId || (varInput && typeof varInput === "object" ? varInput._id || varInput.id : undefined),
+        addonNames: rawAddonList
+          .map((a) => (typeof a === "string" ? a : a?.name || a?.title || a?.label || ""))
+          .map((s) => String(s).trim())
+          .filter(Boolean),
+        specialInstructions: item.specialInstructions || "",
+      };
+    });
 
   const targetUrl = `${CATALOG_SERVICE_URL.replace(/\/+$/, "")}/internal/v1/cart/validate`;
 

@@ -7,6 +7,73 @@ const {
   calculateRoundedBillTotals,
 } = require("../utils/deliveryFeePolicy");
 
+/**
+ * Encodes a list of [lat, lng] coordinate pairs using Google's Encoded Polyline Algorithm (1e5 precision).
+ */
+function encodePolyline(points = []) {
+  if (!Array.isArray(points) || points.length < 2) return "";
+  let prevLat = 0;
+  let prevLng = 0;
+  let encoded = "";
+
+  const encodeValue = (current, prev) => {
+    let diff = Math.round(current * 1e5) - Math.round(prev * 1e5);
+    diff = diff < 0 ? ~(diff << 1) : diff << 1;
+    let out = "";
+    while (diff >= 0x20) {
+      out += String.fromCharCode((0x20 | (diff & 0x1f)) + 63);
+      diff >>= 5;
+    }
+    out += String.fromCharCode(diff + 63);
+    return out;
+  };
+
+  for (const pt of points) {
+    if (!Array.isArray(pt) || pt.length < 2 || !isValidCoord(pt[0], pt[1])) continue;
+    const lat = Number(pt[0]);
+    const lng = Number(pt[1]);
+    encoded += encodeValue(lat, prevLat);
+    encoded += encodeValue(lng, prevLng);
+    prevLat = lat;
+    prevLng = lng;
+  }
+  return encoded;
+}
+
+/**
+ * Resolves a road-following OSRM encoded polyline with a deterministic 2-point fallback.
+ */
+async function resolveRoutePolyline(restCoords, custCoords) {
+  if (!restCoords || !custCoords) return "";
+  if (!isValidCoord(restCoords.lat, restCoords.lng) || !isValidCoord(custCoords.lat, custCoords.lng)) {
+    return "";
+  }
+  const fallback = encodePolyline([
+    [restCoords.lat, restCoords.lng],
+    [custCoords.lat, custCoords.lng],
+  ]);
+
+  if (process.env.ENABLE_OSRM_POLYLINE === "false" || process.env.NODE_ENV === "test") {
+    return fallback;
+  }
+
+  try {
+    const osrmBase = (process.env.OSRM_BASE_URL || "https://router.project-osrm.org").replace(/\/+$/, "");
+    const url = `${osrmBase}/route/v1/driving/${restCoords.lng},${restCoords.lat};${custCoords.lng},${custCoords.lat}?overview=full&geometries=polyline`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
+    if (res.ok) {
+      const json = await res.json();
+      const geom = json?.routes?.[0]?.geometry;
+      if (typeof geom === "string" && geom.length > 0) {
+        return geom;
+      }
+    }
+  } catch {
+    // Non-blocking fallback to 2-point encoded polyline
+  }
+  return fallback;
+}
+
 function calculateDeliveryProgress(status) {
   const progressMap = {
     pending: 10,
@@ -107,6 +174,15 @@ function buildRoute(orderObj) {
 
   const restHasValidCoords = isValidCoord(restLat, restLng);
   const custHasValidCoords = isValidCoord(custLat, custLng);
+  const existingPolyline = typeof orderObj.route?.polyline === "string" ? orderObj.route.polyline.trim() : "";
+  const resolvedPolyline =
+    existingPolyline ||
+    (restHasValidCoords && custHasValidCoords
+      ? encodePolyline([
+          [Number(restLat), Number(restLng)],
+          [Number(custLat), Number(custLng)],
+        ])
+      : "");
 
   return {
     restaurantLocation: {
@@ -119,7 +195,7 @@ function buildRoute(orderObj) {
       lng: custHasValidCoords ? Number(custLng) : null,
       address: custAddress,
     },
-    polyline: orderObj.route?.polyline || "",
+    polyline: resolvedPolyline,
     distance: orderObj.deliveryInfo?.distance ?? null,
   };
 }
@@ -421,6 +497,8 @@ async function releaseClaimedCoupon(couponId) {
 
 module.exports = {
   roundCurrency,
+  encodePolyline,
+  resolveRoutePolyline,
   calculateDeliveryProgress,
   parseDeliveryMinutes,
   enrichOrderTiming,

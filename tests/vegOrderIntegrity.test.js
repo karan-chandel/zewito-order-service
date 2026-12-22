@@ -37,10 +37,20 @@ test("order snapshot uses the catalog-verified isVeg value, not the client value
 
   const validation = await catalogClient.validateCart({
     restaurantId: "restaurant-id",
-    items: [{ itemId: "menu-item-id", quantity: 1, isVeg: true }],
+    items: [
+      {
+        itemId: "menu-item-id",
+        quantity: 1,
+        isVeg: true,
+        selectedVariant: { label: " Large " },
+        selectedAddons: [{ title: " Extra Cheese " }],
+      },
+    ],
   });
   const orderItems = buildOrderItems(validation.verifiedItems);
 
   assert.equal(Object.prototype.hasOwnProperty.call(checkoutPayload.items[0], "isVeg"), false);
+  assert.equal(checkoutPayload.items[0].variantName, "Large");
+  assert.deepEqual(checkoutPayload.items[0].addonNames, ["Extra Cheese"]);
   assert.equal(orderItems[0].isVeg, false);
 });

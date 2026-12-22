@@ -4,6 +4,7 @@ const {
   calculateOrderTotals,
   buildRoute,
   normalizeOrderBillDetails,
+  encodePolyline,
 } = require("../src/services/orderPricingService");
 const { getPeakHourBonus, calculateDeliveryEarnings } = require("../src/utils/deliveryUtils");
 const { isValidCoord, validateDeliveryServiceability } = require("../src/utils/deliveryFeePolicy");
@@ -184,4 +185,29 @@ test("normalizeOrderBillDetails builds consistent summary for trackOrder/getOrde
   assert.equal(summary.finalAmount, 198);
   assert.equal(summary.deliveryPricing.distanceKm, 3.1);
   assert.equal(summary.deliveryPricing.actualDeliveryCost, 35);
+});
+
+test("buildRoute generates non-empty encoded polyline when valid coordinates exist", () => {
+  const polyline = encodePolyline([
+    [29.51548, 75.45554],
+    [29.5152, 75.4521],
+  ]);
+  assert.equal(typeof polyline, "string");
+  assert.ok(polyline.length > 4);
+
+  const route = buildRoute({
+    restaurantId: {
+      name: "Our Cafe Time",
+      address: { geolocation: { latitude: 29.51548, longitude: 75.45554 }, addressLine1: "Nahar Colony", city: "Fatehabad" },
+    },
+    deliveryAddress: {
+      coordinates: { lat: 29.5152, lng: 75.4521 },
+      addressLine1: "Shop 4",
+      city: "Fatehabad",
+    },
+    route: { polyline: "" },
+    deliveryInfo: { distance: 0.34 },
+  });
+  assert.equal(route.polyline, polyline);
+  assert.equal(route.distance, 0.34);
 });
