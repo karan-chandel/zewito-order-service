@@ -33,6 +33,7 @@ const {
   isValidCoord,
   calculateHaversineKm,
   resolveRestaurantCoordinates,
+  validateDeliveryServiceability,
 } = require('../utils/deliveryFeePolicy');
 const {
   calculateDeliveryProgress,
@@ -242,6 +243,20 @@ exports.createOrder = async (req, res, next) => {
             deliveryLocationPre.lng
           )
         : restaurantSnapshot.distanceKm ?? null;
+
+    const serviceabilityCheck = validateDeliveryServiceability({
+      distanceKm: initialDistanceKm,
+      restaurant: restaurantSnapshot,
+    });
+    if (!serviceabilityCheck.isServiceable) {
+      return res.status(400).json({
+        success: false,
+        error: serviceabilityCheck.message,
+        reason: serviceabilityCheck.reason,
+        distanceKm: serviceabilityCheck.distanceKm,
+        maxDeliveryRadiusKm: serviceabilityCheck.maxRadiusKm,
+      });
+    }
 
     // ── 2. Build Order Items & Totals via OrderPricingService ────────────────
     const orderItems = buildOrderItems(verifiedItems, freebieItem);
@@ -724,7 +739,7 @@ exports.getMyOrders = async (req, res, next) => {
     if (status) filter.status = status;
 
     let ordersQuery = Order.find(filter)
-      .populate('customerId', 'name phone addresses')
+      .populate('customerId', 'name phone')
       .populate('restaurantId', 'name images address contact coordinates')
       .populate('riderId', 'name phone vehicleNo currentLocation')
       .sort({ createdAt: -1 })
@@ -900,7 +915,7 @@ async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = f
     : "name address contact images coordinates";
 
   let orderQuery = Order.findOne(getOrderQuery(orderId))
-    .populate("customerId", "name phone addresses")
+    .populate("customerId", "name phone")
     .populate("restaurantId", restaurantPopulateFields)
     .populate("riderId", "name phone vehicleNo vehicleType currentLocation")
     .populate("items.menuItemId", "name images category isVeg");

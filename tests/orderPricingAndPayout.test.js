@@ -2,6 +2,15 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { calculateOrderTotals } = require("../src/services/orderPricingService");
 const { getPeakHourBonus, calculateDeliveryEarnings } = require("../src/utils/deliveryUtils");
+const { validateDeliveryServiceability } = require("../src/utils/deliveryFeePolicy");
+
+test("validateDeliveryServiceability blocks distances beyond 6 km", () => {
+  const ok = validateDeliveryServiceability({ distanceKm: 6, restaurant: { name: "kk bakery" } });
+  assert.equal(ok.isServiceable, true);
+  const blocked = validateDeliveryServiceability({ distanceKm: 43.06, restaurant: { name: "kk bakery" } });
+  assert.equal(blocked.isServiceable, false);
+  assert.equal(blocked.reason, "OUT_OF_DELIVERY_RANGE");
+});
 
 test("calculateOrderTotals decouples rider payout from customer free delivery and rounds payable to whole rupee", () => {
   // Subtotal ₹250 >= ₹199 -> Customer gets FREE delivery (₹0), Rider still gets distance-based earning!

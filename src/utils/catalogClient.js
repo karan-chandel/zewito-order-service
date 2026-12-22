@@ -11,6 +11,8 @@ const {
   round2: roundCurrency,
   calculateHaversineKm,
   resolveRestaurantCoordinates,
+  resolveMaxDeliveryRadiusKm,
+  validateDeliveryServiceability,
   computeCustomerDeliveryFee,
   calculateRoundedBillTotals,
 } = require("./deliveryFeePolicy");
@@ -334,6 +336,32 @@ const localValidateCart = async ({
     };
   }
 
+  // Validate 6 km Delivery Radius when coordinates exist
+  const restCoordsPre = resolveRestaurantCoordinates(restaurant);
+  const preDistanceKm =
+    restCoordsPre && deliveryLocation
+      ? calculateHaversineKm(
+          restCoordsPre.lat,
+          restCoordsPre.lng,
+          deliveryLocation.lat,
+          deliveryLocation.lng
+        )
+      : null;
+  const serviceability = validateDeliveryServiceability({
+    distanceKm: preDistanceKm,
+    restaurant,
+  });
+  if (!serviceability.isServiceable) {
+    return {
+      success: true,
+      isValid: false,
+      reason: serviceability.reason,
+      message: serviceability.message,
+      distanceKm: serviceability.distanceKm,
+      maxDeliveryRadiusKm: serviceability.maxRadiusKm,
+    };
+  }
+
   // Validate Coupon / Auto-Apply Offer
   let discountApplied = 0;
   let freebieItem = null;
@@ -526,6 +554,7 @@ const localValidateCart = async ({
     restaurantId: restaurant._id,
     nameSnapshot: restaurant.name,
     deliveryPricingMode: restaurant.deliveryPricingMode || "DISTANCE_SLAB",
+    deliveryRadius: resolveMaxDeliveryRadiusKm(restaurant),
     deliveryFee: deliveryPricing.customerDeliveryFee,
     baseDeliveryFee: deliveryPricing.baseDeliveryFee,
     deliverySubsidyAmount: deliveryPricing.subsidyAmount,

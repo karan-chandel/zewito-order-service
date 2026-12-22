@@ -87,6 +87,10 @@ rating: {
 },
 
   deliveryTime: String,
+  deliveryRadius: {
+    type: Number,
+    default: 6
+  },
   minOrderAmount: {
     type: Number,
     default: 0

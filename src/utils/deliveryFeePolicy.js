@@ -7,6 +7,11 @@ const DEFAULT_FREE_DELIVERY_MIN_ORDER = (() => {
   return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 199;
 })();
 
+const MAX_DELIVERY_RADIUS_KM = (() => {
+  const raw = Number(process.env.MAX_DELIVERY_RADIUS_KM);
+  return Number.isFinite(raw) && raw > 0 ? round2(raw) : 6;
+})();
+
 const isValidCoord = (lat, lng) => {
   const nLat = Number(lat);
   const nLng = Number(lng);
@@ -42,6 +47,36 @@ function getCustomerDistanceSlabFee(distanceKm) {
   if (km <= 4) return 30;
   if (km <= 7) return 45;
   return 45 + Math.ceil(km - 7) * 8;
+}
+
+function resolveMaxDeliveryRadiusKm(restaurant = {}) {
+  if (process.env.ALLOW_CUSTOM_RESTAURANT_RADIUS === "true") {
+    const custom = Number(restaurant?.deliveryRadius);
+    if (Number.isFinite(custom) && custom > 0) return round2(custom);
+  }
+  return MAX_DELIVERY_RADIUS_KM;
+}
+
+function validateDeliveryServiceability({ distanceKm = null, restaurant = {} } = {}) {
+  const maxRadiusKm = resolveMaxDeliveryRadiusKm(restaurant);
+  if (process.env.ENABLE_DELIVERY_RADIUS_CHECK === "false") {
+    return { isServiceable: true, distanceKm, maxRadiusKm };
+  }
+  if (!Number.isFinite(Number(distanceKm)) || Number(distanceKm) <= 0) {
+    return { isServiceable: true, distanceKm: null, maxRadiusKm };
+  }
+  const dist = round2(Number(distanceKm));
+  if (dist > maxRadiusKm) {
+    const restName = restaurant?.nameSnapshot || restaurant?.name || "this restaurant";
+    return {
+      isServiceable: false,
+      reason: "OUT_OF_DELIVERY_RANGE",
+      distanceKm: dist,
+      maxRadiusKm,
+      message: `Delivery is only available within ${maxRadiusKm} km of ${restName} (selected address is ${dist} km away).`,
+    };
+  }
+  return { isServiceable: true, distanceKm: dist, maxRadiusKm };
 }
 
 function resolveRestaurantCoordinates(restaurant) {
@@ -164,9 +199,12 @@ module.exports = {
   fromPaise,
   round2,
   DEFAULT_FREE_DELIVERY_MIN_ORDER,
+  MAX_DELIVERY_RADIUS_KM,
   isValidCoord,
   calculateHaversineKm,
   getCustomerDistanceSlabFee,
+  resolveMaxDeliveryRadiusKm,
+  validateDeliveryServiceability,
   resolveRestaurantCoordinates,
   computeCustomerDeliveryFee,
   calculateRoundedBillTotals,
