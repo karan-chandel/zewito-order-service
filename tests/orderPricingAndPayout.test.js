@@ -211,3 +211,33 @@ test("buildRoute generates non-empty encoded polyline when valid coordinates exi
   assert.equal(route.polyline, polyline);
   assert.equal(route.distance, 0.34);
 });
+
+test("buildRoute and Haversine preserve 3-decimal distance (~3.5m = 0.003 km) across route, deliveryInfo, and deliveryPricing", () => {
+  const { calculateHaversineKm } = require("../src/utils/deliveryFeePolicy");
+  const distKm = calculateHaversineKm(29.5154814, 75.4555417, 29.5155126, 75.4555406);
+  assert.equal(distKm, 0.003);
+
+  const legacyZeroOrder = {
+    restaurantId: {
+      name: "Our Cafe Time",
+      address: {
+        geolocation: { latitude: 29.5154814, longitude: 75.4555417 },
+        addressLine1: "Nahar Colony",
+        city: "Fatehabad",
+      },
+    },
+    deliveryAddress: {
+      coordinates: { lat: 29.5155126, lng: 75.4555406 },
+      addressLine1: "Near Cafe",
+      city: "Fatehabad",
+    },
+    route: { polyline: "" },
+    deliveryInfo: { distance: 0 },
+    deliveryPricing: { distanceKm: 0 },
+  };
+
+  const route = buildRoute(legacyZeroOrder);
+  assert.equal(route.distance, 0.003);
+  assert.equal(legacyZeroOrder.deliveryInfo.distance, 0.003);
+  assert.equal(legacyZeroOrder.deliveryPricing.distanceKm, 0.003);
+});

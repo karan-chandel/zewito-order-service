@@ -449,6 +449,11 @@ exports.createOrder = async (req, res, next) => {
             )
           : "";
 
+      const resolvedDistanceKm =
+        deliveryPricing?.distanceKm !== undefined && deliveryPricing?.distanceKm !== null
+          ? deliveryPricing.distanceKm
+          : initialDistanceKm;
+
       const route = {
         restaurantLocation: {
           lat: hasValidRestCoords ? Number(rawRestLat) : null,
@@ -461,6 +466,7 @@ exports.createOrder = async (req, res, next) => {
           address: `${deliveryAddress.addressLine1}, ${deliveryAddress.city || ""}`,
         },
         polyline,
+        distance: resolvedDistanceKm,
       };
 
       // ── 6. Create Order in DB ────────────────────────────────────────────────
@@ -509,7 +515,7 @@ exports.createOrder = async (req, res, next) => {
           deliveryInfo: {
             deliveryFee,
             riderEarnings: estimatedRiderEarnings,
-            distance: initialDistanceKm,
+            distance: resolvedDistanceKm,
             pickupOtpVerified: false,
           },
           coupon: appliedCoupon,

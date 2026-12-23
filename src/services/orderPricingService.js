@@ -3,6 +3,7 @@ const { calculateDeliveryEarnings } = require("../utils/deliveryUtils");
 const {
   isValidCoord,
   round2: roundCurrency,
+  calculateHaversineKm,
   computeCustomerDeliveryFee,
   calculateRoundedBillTotals,
 } = require("../utils/deliveryFeePolicy");
@@ -184,6 +185,35 @@ function buildRoute(orderObj) {
         ])
       : "");
 
+  const haversineDistanceKm =
+    restHasValidCoords && custHasValidCoords
+      ? calculateHaversineKm(Number(restLat), Number(restLng), Number(custLat), Number(custLng))
+      : null;
+
+  const rawStoredDistance =
+    orderObj.deliveryInfo?.distance ??
+    orderObj.deliveryPricing?.distanceKm ??
+    orderObj.route?.distance ??
+    null;
+
+  const shouldUseHaversine =
+    rawStoredDistance === null ||
+    rawStoredDistance === undefined ||
+    (Number(rawStoredDistance) === 0 && haversineDistanceKm !== null && haversineDistanceKm > 0);
+
+  const resolvedDistance = shouldUseHaversine
+    ? haversineDistanceKm
+    : Math.round(Number(rawStoredDistance) * 1000) / 1000;
+
+  if (resolvedDistance !== null && Number.isFinite(resolvedDistance)) {
+    if (orderObj.deliveryInfo && typeof orderObj.deliveryInfo === "object") {
+      orderObj.deliveryInfo.distance = resolvedDistance;
+    }
+    if (orderObj.deliveryPricing && typeof orderObj.deliveryPricing === "object") {
+      orderObj.deliveryPricing.distanceKm = resolvedDistance;
+    }
+  }
+
   return {
     restaurantLocation: {
       lat: restHasValidCoords ? Number(restLat) : null,
@@ -196,7 +226,7 @@ function buildRoute(orderObj) {
       address: custAddress,
     },
     polyline: resolvedPolyline,
-    distance: orderObj.deliveryInfo?.distance ?? null,
+    distance: resolvedDistance,
   };
 }
 

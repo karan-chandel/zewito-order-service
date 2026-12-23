@@ -1,6 +1,7 @@
 const toPaise = (value) => Math.round((Number(value) || 0) * 100);
 const fromPaise = (paise) => Math.round(Number(paise) || 0) / 100;
 const round2 = (value) => fromPaise(toPaise(value));
+const roundDistanceKm = (value) => Math.round((Number(value) || 0) * 1000) / 1000;
 
 const DEFAULT_FREE_DELIVERY_MIN_ORDER = (() => {
   const raw = Number(process.env.FREE_DELIVERY_MIN_ORDER);
@@ -39,7 +40,10 @@ function calculateHaversineKm(lat1, lng1, lat2, lng2) {
       Math.sin(dLng / 2) *
       Math.sin(dLng / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c * 100) / 100;
+  const rawKm = R * c;
+  if (rawKm <= 0) return 0;
+  const roundedKm = roundDistanceKm(rawKm);
+  return roundedKm > 0 ? roundedKm : 0.001;
 }
 
 /**
@@ -85,7 +89,7 @@ function validateDeliveryServiceability({ distanceKm = null, restaurant = {}, re
     }
     return { isServiceable: true, distanceKm: null, maxRadiusKm };
   }
-  const dist = round2(Number(distanceKm));
+  const dist = roundDistanceKm(Number(distanceKm));
   if (dist > maxRadiusKm) {
     const restName = restaurant?.nameSnapshot || restaurant?.name || "this restaurant";
     return {
@@ -125,7 +129,7 @@ function computeCustomerDeliveryFee({ subtotal = 0, distanceKm = null, restauran
     distanceKm !== "" &&
     Number.isFinite(Number(distanceKm)) &&
     Number(distanceKm) >= 0;
-  const effectiveDistance = hasValidDistance ? round2(Number(distanceKm)) : null;
+  const effectiveDistance = hasValidDistance ? roundDistanceKm(Number(distanceKm)) : null;
 
   const configuredFlatFee = Math.max(
     0,
