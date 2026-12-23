@@ -66,6 +66,37 @@ if (REDIS_URL && REDIS_URL.trim() !== "") {
   console.log("ℹ️ [Core Tracking] REDIS_URL not configured. Operating in high-speed in-memory mode.");
 }
 
+function normalizeAccuracyMeters(raw) {
+  if (raw === undefined || raw === null || raw === "" || typeof raw === "boolean") {
+    return null;
+  }
+  const val = Number(raw);
+  if (!Number.isFinite(val) || val < 0) return null;
+  return Math.round(val * 10) / 10;
+}
+
+function deriveGpsConfidence(accuracyMeters) {
+  if (typeof accuracyMeters !== "number" || !Number.isFinite(accuracyMeters)) {
+    return null;
+  }
+  if (accuracyMeters <= 50) return "high";
+  if (accuracyMeters <= 150) return "medium";
+  return "low";
+}
+
+function parseRedisAccuracy(raw) {
+  if (raw === undefined || raw === null || raw === "" || raw === "null") return null;
+  const n = parseFloat(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function parseRedisConfidence(raw, accuracyMeters = null) {
+  if (raw && raw !== "null" && ["high", "medium", "low"].includes(raw)) {
+    return raw;
+  }
+  return deriveGpsConfidence(accuracyMeters);
+}
+
 /**
  * Record High-Frequency Rider Geoping
  * Updates Redis GEO + Hash cache, publishes event on Redis Pub/Sub channel
@@ -80,6 +111,9 @@ async function recordRiderLocation(data) {
     riderName = "",
     speed = 0,
     heading = 0,
+    accuracy,
+    accuracyMeters: rawAccuracyMeters,
+    locationConfidence: rawLocationConfidence,
   } = data;
 
   if (!riderId || lat === undefined || lng === undefined) {
@@ -100,6 +134,14 @@ async function recordRiderLocation(data) {
     return { success: false, error: "Invalid geographic coordinates: lat must be -90..90, lng must be -180..180" };
   }
 
+  const accuracyMeters = normalizeAccuracyMeters(
+    rawAccuracyMeters !== undefined ? rawAccuracyMeters : accuracy
+  );
+  const locationConfidence =
+    rawLocationConfidence && ["high", "medium", "low"].includes(rawLocationConfidence)
+      ? rawLocationConfidence
+      : deriveGpsConfidence(accuracyMeters);
+
   const timestamp = new Date().toISOString();
 
   const record = {
@@ -111,6 +153,8 @@ async function recordRiderLocation(data) {
     riderName,
     speed: parseFloat(speed) || 0,
     heading: parseFloat(heading) || 0,
+    accuracyMeters,
+    locationConfidence,
     updatedAt: timestamp,
   };
 
@@ -136,6 +180,8 @@ async function recordRiderLocation(data) {
         riderName,
         speed: String(record.speed),
         heading: String(record.heading),
+        accuracyMeters: accuracyMeters !== null ? String(accuracyMeters) : "",
+        locationConfidence: locationConfidence || "",
         updatedAt: timestamp,
       });
       pipeline.expire(hashKey, 3600); // 1 hour TTL
@@ -148,6 +194,8 @@ async function recordRiderLocation(data) {
           lng: String(numericLng),
           address,
           riderName,
+          accuracyMeters: accuracyMeters !== null ? String(accuracyMeters) : "",
+          locationConfidence: locationConfidence || "",
           updatedAt: timestamp,
         });
         pipeline.expire(orderKey, 7200); // 2 hours TTL
@@ -227,6 +275,8 @@ async function getCachedRiderPosition(riderId) {
     try {
       const data = await redisClient.hgetall(`rider:pos:${riderId}`);
       if (data && data.lat && data.lng) {
+        const accuracyMeters = parseRedisAccuracy(data.accuracyMeters);
+        const locationConfidence = parseRedisConfidence(data.locationConfidence, accuracyMeters);
         return {
           riderId,
           lat: parseFloat(data.lat),
@@ -236,6 +286,8 @@ async function getCachedRiderPosition(riderId) {
           riderName: data.riderName || "",
           speed: parseFloat(data.speed) || 0,
           heading: parseFloat(data.heading) || 0,
+          accuracyMeters,
+          locationConfidence,
           updatedAt: data.updatedAt,
         };
       }
@@ -255,6 +307,8 @@ async function getCachedOrderTracking(orderId) {
     try {
       const data = await redisClient.hgetall(`order:tracking:${orderId}`);
       if (data && data.lat && data.lng) {
+        const accuracyMeters = parseRedisAccuracy(data.accuracyMeters);
+        const locationConfidence = parseRedisConfidence(data.locationConfidence, accuracyMeters);
         return {
           orderId,
           riderId: data.riderId,
@@ -262,6 +316,8 @@ async function getCachedOrderTracking(orderId) {
           lng: parseFloat(data.lng),
           address: data.address || "",
           riderName: data.riderName || "",
+          accuracyMeters,
+          locationConfidence,
           updatedAt: data.updatedAt,
         };
       }
@@ -309,6 +365,8 @@ function setupTrackingSubscriber(io) {
         if (payload.event === "rider_location_changed" || payload.event === "rider_location_update" || payload.lat !== undefined) {
           const lat = parseFloat(payload.lat);
           const lng = parseFloat(payload.lng);
+          const accuracyMeters = normalizeAccuracyMeters(payload.accuracyMeters);
+          const locationConfidence = parseRedisConfidence(payload.locationConfidence, accuracyMeters);
           const fullPayload = {
             orderId: orderId,
             riderId: payload.riderId,
@@ -316,8 +374,16 @@ function setupTrackingSubscriber(io) {
             lat,
             lng,
             location: { lat, lng },
-            currentLocation: { lat, lng, address: payload.address || "" },
+            currentLocation: {
+              lat,
+              lng,
+              address: payload.address || "",
+              accuracyMeters,
+              locationConfidence,
+            },
             address: payload.address || "",
+            accuracyMeters,
+            locationConfidence,
             timestamp: payload.updatedAt || new Date(),
           };
 
@@ -351,6 +417,8 @@ function setupTrackingSubscriber(io) {
 }
 
 module.exports = {
+  normalizeAccuracyMeters,
+  deriveGpsConfidence,
   recordRiderLocation,
   shouldPersistToDb,
   forcePersistDb,

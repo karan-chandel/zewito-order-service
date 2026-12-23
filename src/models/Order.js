@@ -53,6 +53,8 @@ const orderSchema = new mongoose.Schema({
     lat: Number,
     lng: Number,
     address: String,
+    accuracyMeters: Number,
+    locationConfidence: String,
     updatedAt: Date
   },
 
@@ -147,6 +149,8 @@ const orderSchema = new mongoose.Schema({
     receiverName: String,
     receiverPhone: String,
     deliveryInstructions: String,
+    accuracyMeters: Number,
+    locationConfidence: String,
     coordinates: {
       lat: Number,
       lng: Number

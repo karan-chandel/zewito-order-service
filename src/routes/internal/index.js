@@ -14,6 +14,10 @@ const {
   getCustomerCouponUsageCounts,
   getRestaurantOfferAnalytics,
 } = require("../../services/orderAnalyticsService");
+const {
+  normalizeAccuracyMeters,
+  deriveGpsConfidence,
+} = require("../../utils/redisTracking");
 
 function safeEqual(a, b) {
   if (!a || !b || typeof a !== "string" || typeof b !== "string") return false;
@@ -67,10 +71,19 @@ router.post("/rider-sync", async (req, res, next) => {
     }
     if (effectivePhone) updateSet.phone = effectivePhone;
     if (location && location.lat !== undefined && location.lng !== undefined) {
+      const rawAcc =
+        location.accuracyMeters !== undefined ? location.accuracyMeters : location.accuracy;
+      const accuracyMeters = normalizeAccuracyMeters(rawAcc);
+      const locationConfidence =
+        location.locationConfidence && ["high", "medium", "low"].includes(location.locationConfidence)
+          ? location.locationConfidence
+          : deriveGpsConfidence(accuracyMeters);
       updateSet.currentLocation = {
         lat: Number(location.lat),
         lng: Number(location.lng),
         address: location.address || "",
+        accuracyMeters,
+        locationConfidence,
         lastUpdated: location.lastUpdated ? new Date(location.lastUpdated) : new Date(),
       };
     }
@@ -143,10 +156,14 @@ router.post("/rider-sync", async (req, res, next) => {
       }
 
       if (location && location.lat !== undefined && location.lng !== undefined) {
+        const accuracyMeters = updateSet.currentLocation?.accuracyMeters ?? null;
+        const locationConfidence = updateSet.currentLocation?.locationConfidence ?? null;
         io.to(`rider_${riderId}`).emit("rider_location_updated", {
           riderId,
           location: { lat: Number(location.lat), lng: Number(location.lng) },
           address: location.address || "",
+          accuracyMeters,
+          locationConfidence,
           timestamp: new Date(),
         });
 
@@ -155,11 +172,17 @@ router.post("/rider-sync", async (req, res, next) => {
           if (order) {
             const locPayload = {
               orderId: order.orderId,
+              lat: Number(location.lat),
+              lng: Number(location.lng),
               location: {
                 lat: Number(location.lat),
                 lng: Number(location.lng),
                 address: location.address || "",
+                accuracyMeters,
+                locationConfidence,
               },
+              accuracyMeters,
+              locationConfidence,
               riderId,
               timestamp: new Date(),
             };

@@ -263,9 +263,21 @@ const processOrderDeliveryPayout = async (order, rider) => {
   }
 };
 
-const forwardGeoping = async ({ riderId, lat, lng, address = "", orderId, riderName = "", status = "online" }) => {
+const forwardGeoping = async ({
+  riderId,
+  lat,
+  lng,
+  address = "",
+  orderId,
+  riderName = "",
+  status = "online",
+  accuracy,
+  accuracyMeters,
+  locationConfidence,
+}) => {
   if (!LOGISTICS_SERVICE_URL || !riderId) return null;
   const targetUrl = `${LOGISTICS_SERVICE_URL.replace(/\/+$/, "")}/api/v1/tracking/geoping`;
+  const resolvedAccuracy = accuracyMeters !== undefined ? accuracyMeters : accuracy;
   try {
     const { status: httpStatus, data } = await postJson(
       targetUrl,
@@ -275,6 +287,10 @@ const forwardGeoping = async ({ riderId, lat, lng, address = "", orderId, riderN
         lng,
         address,
         ...(orderId ? { orderId: String(orderId) } : {}),
+        ...(resolvedAccuracy !== undefined && resolvedAccuracy !== null
+          ? { accuracyMeters: resolvedAccuracy }
+          : {}),
+        ...(locationConfidence ? { locationConfidence } : {}),
         riderName,
         status,
       },

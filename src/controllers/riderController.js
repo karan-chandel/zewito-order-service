@@ -17,7 +17,12 @@ function stripRiderOrderOtps(orderObj) {
 const logisticsClient = require('../utils/logisticsClient');
 const riderClient = require('../utils/riderClient');
 const { uploadBufferToCloudinary } = require('../middlewares/upload');
-const { recordRiderLocation, shouldPersistToDb } = require('../utils/redisTracking');
+const {
+  normalizeAccuracyMeters,
+  deriveGpsConfidence,
+  recordRiderLocation,
+  shouldPersistToDb,
+} = require('../utils/redisTracking');
 const path = require('path');
 const fs = require('fs');
 
@@ -457,7 +462,7 @@ exports.updateRiderAvailability = async (req, res, next) => {
 // ✅ Update Rider Location
 exports.updateRiderLocation = async (req, res, next) => {
   try {
-    const { lat, lng, address } = req.body;
+    const { lat, lng, address, accuracy, accuracyMeters: rawAccuracyMeters } = req.body;
 
     if (lat === undefined || lng === undefined) {
       return res.status(400).json({
@@ -482,6 +487,10 @@ exports.updateRiderLocation = async (req, res, next) => {
       });
     }
     const riderId = req.user._id;
+    const accuracyMeters = normalizeAccuracyMeters(
+      rawAccuracyMeters !== undefined ? rawAccuracyMeters : accuracy
+    );
+    const locationConfidence = deriveGpsConfidence(accuracyMeters);
 
     // 1. Fast Redis Geospatial index update (< 1ms)
     recordRiderLocation({
@@ -489,7 +498,9 @@ exports.updateRiderLocation = async (req, res, next) => {
       lat: numericLat,
       lng: numericLng,
       address,
-      riderName: req.user.name || 'Delivery Partner'
+      riderName: req.user.name || 'Delivery Partner',
+      accuracyMeters,
+      locationConfidence,
     }).catch(() => {});
 
     // 2. Fetch rider & order for socket broadcast
@@ -509,6 +520,8 @@ exports.updateRiderLocation = async (req, res, next) => {
         lat: numericLat,
         lng: numericLng,
         address: effectiveAddress,
+        accuracyMeters,
+        locationConfidence,
         lastUpdated: new Date()
       };
       await rider.save().catch(err => console.warn('⚠️ [Rider DB Write-Behind]', err.message));
@@ -521,6 +534,8 @@ exports.updateRiderLocation = async (req, res, next) => {
         riderId: rider._id,
         location: { lat: numericLat, lng: numericLng },
         address: effectiveAddress,
+        accuracyMeters,
+        locationConfidence,
         timestamp: new Date()
       });
     }
@@ -537,8 +552,16 @@ exports.updateRiderLocation = async (req, res, next) => {
             lat: numericLat,
             lng: numericLng,
             location: { lat: numericLat, lng: numericLng },
-            currentLocation: { lat: numericLat, lng: numericLng, address: effectiveAddress },
+            currentLocation: {
+              lat: numericLat,
+              lng: numericLng,
+              address: effectiveAddress,
+              accuracyMeters,
+              locationConfidence,
+            },
             address: effectiveAddress,
+            accuracyMeters,
+            locationConfidence,
             timestamp: new Date()
           };
 
@@ -555,7 +578,9 @@ exports.updateRiderLocation = async (req, res, next) => {
           lng: numericLng,
           address: effectiveAddress,
           orderId: activeOrder.orderId,
-          riderName: rider.name
+          riderName: rider.name,
+          accuracyMeters,
+          locationConfidence,
         }).catch(() => {});
       }
     }
@@ -568,6 +593,8 @@ exports.updateRiderLocation = async (req, res, next) => {
       orderId: activeOrder?.orderId,
       riderName: rider.name,
       status: rider.isAvailable ? 'available' : rider.isOnline ? 'online' : 'offline',
+      accuracyMeters,
+      locationConfidence,
     }).catch(() => {});
 
     res.json({

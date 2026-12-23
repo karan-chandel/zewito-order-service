@@ -12,6 +12,17 @@ const addressSchema = new mongoose.Schema({
   landmark: { type: String, default: "" },
   latitude: { type: Number },
   longitude: { type: Number },
+  accuracyMeters: { type: Number, default: null },
+  locationSource: {
+    type: String,
+    enum: ['gps', 'pin_drag', 'manual_search', 'pincode'],
+    default: 'gps'
+  },
+  locationConfidence: {
+    type: String,
+    enum: ['high', 'medium', 'low'],
+    default: 'medium'
+  },
   isDefault: { type: Boolean, default: false },
   receiverName: { type: String, default: null },
   receiverPhone: { type: String, default: null },

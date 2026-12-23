@@ -37,6 +37,8 @@ const riderSchema = new mongoose.Schema({
     lat: { type: Number, default: 0 },
     lng: { type: Number, default: 0 },
     address: String,
+    accuracyMeters: { type: Number, default: null },
+    locationConfidence: { type: String, enum: ['high', 'medium', 'low'], default: null },
     lastUpdated: { type: Date, default: Date.now }
   },
   
