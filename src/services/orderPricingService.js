@@ -495,6 +495,58 @@ async function releaseClaimedCoupon(couponId) {
   }
 }
 
+/**
+ * Validates configurable COD maximum order limit when `MAX_COD_ORDER_AMOUNT`
+ * (or explicit `maxCodAmount`) is set to a finite positive number > 0.
+ */
+function validateCodOrderLimit({ paymentMethod, finalAmount, maxCodAmount } = {}) {
+  const normalizedMethod = String(paymentMethod || "").trim().toLowerCase();
+  const isCod = ["cod", "cash_on_delivery", "cash"].includes(normalizedMethod);
+  const numericFinal = Number(finalAmount);
+
+  if (!isCod) {
+    return {
+      allowed: true,
+      maxCodAmount: null,
+      finalAmount: Number.isFinite(numericFinal) ? numericFinal : 0,
+    };
+  }
+
+  const rawLimit = maxCodAmount !== undefined ? maxCodAmount : process.env.MAX_COD_ORDER_AMOUNT;
+  if (rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === "") {
+    return {
+      allowed: true,
+      maxCodAmount: null,
+      finalAmount: Number.isFinite(numericFinal) ? numericFinal : 0,
+    };
+  }
+
+  const numericLimit = Number(rawLimit);
+  if (!Number.isFinite(numericLimit) || numericLimit <= 0) {
+    return {
+      allowed: true,
+      maxCodAmount: null,
+      finalAmount: Number.isFinite(numericFinal) ? numericFinal : 0,
+    };
+  }
+
+  if (Number.isFinite(numericFinal) && numericFinal > numericLimit) {
+    return {
+      allowed: false,
+      reason: "COD_LIMIT_EXCEEDED",
+      maxCodAmount: numericLimit,
+      finalAmount: numericFinal,
+      message: `Cash on Delivery is available up to ₹${numericLimit} per order. Your order total is ₹${numericFinal}.`,
+    };
+  }
+
+  return {
+    allowed: true,
+    maxCodAmount: numericLimit,
+    finalAmount: Number.isFinite(numericFinal) ? numericFinal : 0,
+  };
+}
+
 module.exports = {
   roundCurrency,
   encodePolyline,
@@ -508,4 +560,5 @@ module.exports = {
   normalizeOrderBillDetails,
   claimCouponAndBuildOfferSnapshot,
   releaseClaimedCoupon,
+  validateCodOrderLimit,
 };

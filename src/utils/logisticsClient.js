@@ -333,8 +333,53 @@ const getOrderLiveTracking = async ({ orderId, orderMongoId, riderId } = {}) => 
   return best;
 };
 
+/**
+ * Fetches nearby active riders from zewito-logistics-service within `radiusKm`.
+ * Best-effort helper with a 1200ms timeout; returns [] on any failure.
+ */
+const getNearbyRiders = async ({ lat, lng, radiusKm = 5 } = {}) => {
+  if (!LOGISTICS_SERVICE_URL) return [];
+  const numericLat = Number(lat);
+  const numericLng = Number(lng);
+  if (!Number.isFinite(numericLat) || !Number.isFinite(numericLng)) return [];
+  if (Math.abs(numericLat) <= 0.0001 && Math.abs(numericLng) <= 0.0001) return [];
+
+  const radius = Number.isFinite(Number(radiusKm)) && Number(radiusKm) > 0 ? Number(radiusKm) : 5;
+  const baseUrl = LOGISTICS_SERVICE_URL.replace(/\/+$/, "");
+  const targetUrl = `${baseUrl}/api/v1/tracking/nearby-riders?lat=${encodeURIComponent(numericLat)}&lng=${encodeURIComponent(numericLng)}&radiusKm=${encodeURIComponent(radius)}`;
+
+  try {
+    if (typeof globalThis.fetch === "function") {
+      const response = await fetch(targetUrl, {
+        method: "GET",
+        headers: getInternalSecretHeaders(),
+        signal: AbortSignal.timeout(1200),
+      });
+      if (!response.ok) return [];
+      const data = await response.json().catch(() => null);
+      return Array.isArray(data?.riders)
+        ? data.riders
+        : Array.isArray(data?.data)
+          ? data.data
+          : [];
+    }
+
+    const { status: httpStatus, data } = await getJson(targetUrl, getInternalSecretHeaders(), 1200);
+    if (httpStatus < 200 || httpStatus >= 300) return [];
+    return Array.isArray(data?.riders)
+      ? data.riders
+      : Array.isArray(data?.data)
+        ? data.data
+        : [];
+  } catch (err) {
+    console.warn(`⚠️ [LogisticsClient] getNearbyRiders failed: ${err.message}`);
+    return [];
+  }
+};
+
 module.exports = {
   processOrderDeliveryPayout,
   forwardGeoping,
   getOrderLiveTracking,
+  getNearbyRiders,
 };

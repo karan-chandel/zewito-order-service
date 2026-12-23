@@ -41,7 +41,11 @@ const orderSchema = new mongoose.Schema({
     pickupOtp: { type: String, select: false },
     pickupOtpGeneratedAt: Date,
     pickupOtpVerified: { type: Boolean, default: false },
-    pickupOtpVerifiedAt: Date
+    pickupOtpVerifiedAt: Date,
+    deliveryOtp: { type: String, select: false },
+    deliveryOtpGeneratedAt: Date,
+    deliveryOtpVerified: { type: Boolean, default: false },
+    deliveryOtpVerifiedAt: Date
   },
 
   // Real-time location tracking

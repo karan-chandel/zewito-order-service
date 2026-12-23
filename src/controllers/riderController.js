@@ -3,7 +3,17 @@ const User = require('../models/User');
 const Rider = require('../models/Rider');
 const Order = require('../models/Order');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
-const { generatePickupOtp, verifyOtpConstantTime, stripPickupOtp } = require('../utils/pickupOtp');
+const {
+  generatePickupOtp,
+  verifyOtpConstantTime,
+  stripPickupOtp,
+  ensureOrderDeliveryOtp,
+  stripDeliveryOtp,
+} = require('../utils/pickupOtp');
+
+function stripRiderOrderOtps(orderObj) {
+  return stripDeliveryOtp(stripPickupOtp(orderObj));
+}
 const logisticsClient = require('../utils/logisticsClient');
 const riderClient = require('../utils/riderClient');
 const { uploadBufferToCloudinary } = require('../middlewares/upload');
@@ -859,7 +869,7 @@ exports.acceptOrder = async (req, res, next) => {
       }
     }
 
-    const orderWithEarnings = stripPickupOtp({
+    const orderWithEarnings = stripRiderOrderOtps({
       ...order.toObject(),
       deliveryDistance: Math.round(persistedDistance * 100) / 100,
       estimatedEarnings: effectiveEarnings
@@ -908,9 +918,11 @@ exports.getAcceptedOrders = async (req, res, next) => {
           .sort({ createdAt: -1 })
       : [];
 
+    const sanitizedAccepted = acceptedOrders.map((d) => stripRiderOrderOtps(d.toObject()));
+
     res.json({
       success: true,
-      data: acceptedOrders
+      data: sanitizedAccepted
     });
   } catch (error) {
     next(error);
@@ -926,54 +938,63 @@ const RIDER_ALLOWED_FROM = {
   failed: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'],
 };
 
-async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng }) {
+async function applyRiderOrderTransition({ req, res, next, status, statusOverride, otp, note, lat, lng }) {
+  const targetStatus = statusOverride || status;
+  const effectiveNote = note !== undefined ? note : req.body?.note;
+  const effectiveLat = lat !== undefined ? lat : req.body?.lat;
+  const effectiveLng = lng !== undefined ? lng : req.body?.lng;
   const validStatuses = Object.keys(RIDER_ALLOWED_FROM);
 
-  if (!validStatuses.includes(status)) {
+  if (!validStatuses.includes(targetStatus)) {
     return res.status(400).json({
       success: false,
       message: 'Invalid status'
     });
   }
 
-  const rider = await riderClient.getRiderById(req.user._id, req.user.phone);
-  if (!rider) {
-    return res.status(404).json({
-      success: false,
-      message: 'Rider not found'
-    });
+  const isAdmin = Boolean(req.admin || ['admin', 'super_admin'].includes(req.user?.role));
+  let rider = null;
+  if (!isAdmin) {
+    rider = await riderClient.getRiderById(req.user._id, req.user.phone);
+    if (!rider) {
+      return res.status(404).json({
+        success: false,
+        message: 'Rider not found'
+      });
+    }
   }
 
   const orderQuery = {
     $or: [
       { orderId: req.params.orderId },
-      ...(mongoose.Types.ObjectId.isValid(req.params.orderId) ? [{ _id: req.params.orderId }] : [])
+      ...(mongoose.Types.ObjectId.isValid(String(req.params.orderId || '')) ? [{ _id: req.params.orderId }] : [])
     ],
-    riderId: rider._id
+    ...(!isAdmin ? { riderId: rider._id } : {})
   };
-  const order = await Order.findOne(orderQuery)
-    .select('+deliveryInfo.pickupOtp')
+  const existingOrder = await Order.findOne(orderQuery)
+    .select('+deliveryInfo.pickupOtp +deliveryInfo.deliveryOtp')
     .populate('restaurantId', 'name')
     .populate('customerId', 'name');
 
-  if (!order) {
+  if (!existingOrder) {
     return res.status(404).json({
       success: false,
       message: 'Order not found'
     });
   }
 
-  const allowedFromStatuses = RIDER_ALLOWED_FROM[status];
-  if (!allowedFromStatuses.includes(order.status)) {
+  const allowedFromStatuses = RIDER_ALLOWED_FROM[targetStatus];
+  if (!allowedFromStatuses.includes(existingOrder.status)) {
     return res.status(409).json({
       success: false,
-      message: `Cannot transition order from '${order.status}' to '${status}'`
+      message: `Cannot transition order from '${existingOrder.status}' to '${targetStatus}'`
     });
   }
 
-  if (status === 'picked_up') {
-    const providedOtp = otp !== undefined && otp !== null ? String(otp).trim() : '';
-    const expectedOtp = order.deliveryInfo?.pickupOtp;
+  if (targetStatus === 'picked_up') {
+    const rawPickupOtp = otp !== undefined ? otp : (req.body?.otp ?? req.body?.pickupOtp);
+    const providedOtp = rawPickupOtp !== undefined && rawPickupOtp !== null ? String(rawPickupOtp).trim() : '';
+    const expectedOtp = existingOrder.deliveryInfo?.pickupOtp;
 
     if (!expectedOtp) {
       return res.status(400).json({
@@ -996,8 +1017,8 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
       });
     }
   } else if (
-    ['out_for_delivery', 'arrived_at_location', 'delivered'].includes(status) &&
-    (order.deliveryInfo?.pickupOtp && !order.deliveryInfo?.pickupOtpVerified)
+    ['out_for_delivery', 'arrived_at_location', 'delivered'].includes(targetStatus) &&
+    (existingOrder.deliveryInfo?.pickupOtp && !existingOrder.deliveryInfo?.pickupOtpVerified)
   ) {
     return res.status(400).json({
       success: false,
@@ -1006,9 +1027,9 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
   }
 
   if (
-    status === 'delivered' &&
-    !['cod', 'cash_on_delivery'].includes(order.paymentMethod) &&
-    order.paymentStatus !== 'paid'
+    targetStatus === 'delivered' &&
+    !['cod', 'cash_on_delivery'].includes(existingOrder.paymentMethod) &&
+    existingOrder.paymentStatus !== 'paid'
   ) {
     return res.status(400).json({
       success: false,
@@ -1016,35 +1037,106 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     });
   }
 
-  const previousStatus = order.status;
+  let deliveryOtpVerifiedNow = false;
+  if (
+    targetStatus === 'delivered' &&
+    process.env.ENABLE_DELIVERY_OTP !== 'false' &&
+    existingOrder.deliveryInfo?.deliveryOtp &&
+    !isAdmin
+  ) {
+    const rawDeliveryOtp = req.body?.otp ?? req.body?.deliveryOtp ?? otp;
+    const providedDeliveryOtp =
+      rawDeliveryOtp !== undefined && rawDeliveryOtp !== null ? String(rawDeliveryOtp).trim() : '';
+
+    if (!providedDeliveryOtp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Customer delivery OTP is required to complete delivery',
+        reason: 'DELIVERY_OTP_REQUIRED',
+      });
+    }
+
+    if (!verifyOtpConstantTime(existingOrder.deliveryInfo.deliveryOtp, providedDeliveryOtp)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid customer delivery OTP. Please ask the customer for the 4-digit delivery code.',
+        reason: 'INVALID_DELIVERY_OTP',
+      });
+    }
+    deliveryOtpVerifiedNow = true;
+  }
+
+  const previousStatus = existingOrder.status;
   const now = new Date();
+  const resolvedNote =
+    targetStatus === 'delivered' && isAdmin
+      ? (effectiveNote || 'Admin delivery override')
+      : effectiveNote;
+  const actorId = isAdmin
+    ? (req.admin?._id || req.user?._id || req.tokenUserId || existingOrder.riderId)
+    : rider._id;
   const statusHistoryEntry = {
-    status,
-    updatedBy: rider._id,
-    note,
+    status: targetStatus,
+    updatedBy: actorId,
+    note: resolvedNote,
     timestamp: now,
-    ...(lat !== undefined && lng !== undefined && Number.isFinite(Number(lat)) && Number.isFinite(Number(lng))
-      ? { location: { lat: Number(lat), lng: Number(lng) } }
+    ...(effectiveLat !== undefined &&
+    effectiveLng !== undefined &&
+    Number.isFinite(Number(effectiveLat)) &&
+    Number.isFinite(Number(effectiveLng))
+      ? { location: { lat: Number(effectiveLat), lng: Number(effectiveLng) } }
       : {})
   };
 
-  const setUpdate = { status };
-  if (status === 'picked_up') {
+  let generatedDeliveryOtp = null;
+  let generatedDeliveryOtpAt = null;
+  const setUpdate = { status: targetStatus };
+
+  if (targetStatus === 'picked_up') {
+    const hadDeliveryOtp = Boolean(existingOrder.deliveryInfo?.deliveryOtp);
+    const deliveryOtpValue = ensureOrderDeliveryOtp(existingOrder);
     setUpdate['deliveryInfo.pickedUpAt'] = now;
     setUpdate['deliveryInfo.pickupOtpVerified'] = true;
     setUpdate['deliveryInfo.pickupOtpVerifiedAt'] = now;
-  } else if (status === 'delivered') {
+    setUpdate['deliveryInfo.deliveryOtp'] = existingOrder.deliveryInfo.deliveryOtp;
+    setUpdate['deliveryInfo.deliveryOtpGeneratedAt'] = existingOrder.deliveryInfo.deliveryOtpGeneratedAt;
+    setUpdate['deliveryInfo.deliveryOtpVerified'] = false;
+    setUpdate['deliveryInfo.deliveryOtpVerifiedAt'] = null;
+    if (!hadDeliveryOtp) {
+      generatedDeliveryOtp = deliveryOtpValue;
+      generatedDeliveryOtpAt = existingOrder.deliveryInfo.deliveryOtpGeneratedAt;
+    }
+  } else if (
+    ['out_for_delivery', 'arrived_at_location'].includes(targetStatus) &&
+    !existingOrder.deliveryInfo?.deliveryOtp
+  ) {
+    const deliveryOtpValue = ensureOrderDeliveryOtp(existingOrder);
+    setUpdate['deliveryInfo.deliveryOtp'] = existingOrder.deliveryInfo.deliveryOtp;
+    setUpdate['deliveryInfo.deliveryOtpGeneratedAt'] = existingOrder.deliveryInfo.deliveryOtpGeneratedAt;
+    setUpdate['deliveryInfo.deliveryOtpVerified'] = false;
+    setUpdate['deliveryInfo.deliveryOtpVerifiedAt'] = null;
+    generatedDeliveryOtp = deliveryOtpValue;
+    generatedDeliveryOtpAt = existingOrder.deliveryInfo.deliveryOtpGeneratedAt;
+  } else if (targetStatus === 'delivered') {
     setUpdate.deliveredAt = now;
     setUpdate['deliveryInfo.deliveredAt'] = now;
     setUpdate['deliveryInfo.actualDeliveryTime'] = now;
-    if (['cod', 'cash_on_delivery'].includes(order.paymentMethod) && order.paymentStatus !== 'paid') {
+    if (deliveryOtpVerifiedNow) {
+      setUpdate['deliveryInfo.deliveryOtpVerified'] = true;
+      setUpdate['deliveryInfo.deliveryOtpVerifiedAt'] = now;
+    }
+    if (['cod', 'cash_on_delivery'].includes(existingOrder.paymentMethod) && existingOrder.paymentStatus !== 'paid') {
       setUpdate.paymentStatus = 'paid';
     }
   }
 
   // Atomic state claim prevents duplicate payout or double earnings increment
   const claimedOrder = await Order.findOneAndUpdate(
-    { _id: order._id, riderId: rider._id, status: { $in: allowedFromStatuses } },
+    {
+      _id: existingOrder._id,
+      ...(!isAdmin ? { riderId: rider._id } : {}),
+      status: { $in: allowedFromStatuses }
+    },
     { $set: setUpdate, $push: { statusHistory: statusHistoryEntry } },
     { new: true }
   )
@@ -1059,13 +1151,20 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     });
   }
 
+  const order = existingOrder;
   Object.assign(order, claimedOrder.toObject());
+  const targetRiderId = isAdmin
+    ? (existingOrder.riderId?._id || existingOrder.riderId || null)
+    : rider._id;
+  const payoutRiderObj = isAdmin
+    ? (claimedOrder.riderId || (targetRiderId ? { _id: targetRiderId } : null))
+    : rider;
   const riderSyncPayload = {};
   const localRiderUpdate = {};
 
-  if (status === 'delivered') {
+  if (targetStatus === 'delivered' && targetRiderId) {
     // 🏍️ Process Delivery Partner Payout via zewito-logistics-service microservice
-    const payoutResult = await logisticsClient.processOrderDeliveryPayout(order, rider);
+    const payoutResult = await logisticsClient.processOrderDeliveryPayout(order, payoutRiderObj);
     const earnings = payoutResult.totalPayout;
     const isCodOrder = ['cod', 'cash_on_delivery'].includes(String(order.paymentMethod || '').toLowerCase());
 
@@ -1097,7 +1196,7 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
       'earnings.weekly': earnings,
       'earnings.monthly': earnings
     };
-  } else if (status === 'failed') {
+  } else if (targetStatus === 'failed' && targetRiderId) {
     riderSyncPayload.isAvailable = true;
     riderSyncPayload.currentOrder = null;
     riderSyncPayload.incrementCancelledDeliveries = 1;
@@ -1107,11 +1206,11 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
   }
 
   const tasks = [];
-  if (Object.keys(localRiderUpdate).length > 0) {
-    tasks.push(Rider.findByIdAndUpdate(rider._id, localRiderUpdate).catch(() => {}));
+  if (targetRiderId && Object.keys(localRiderUpdate).length > 0) {
+    tasks.push(Rider.findByIdAndUpdate(targetRiderId, localRiderUpdate).catch(() => {}));
   }
-  if (Object.keys(riderSyncPayload).length > 0) {
-    tasks.push(riderClient.syncRiderStats(rider._id, riderSyncPayload));
+  if (targetRiderId && Object.keys(riderSyncPayload).length > 0) {
+    tasks.push(riderClient.syncRiderStats(targetRiderId, riderSyncPayload));
   }
 
   if (tasks.length > 0) {
@@ -1120,8 +1219,12 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
 
   const io = req.app.get('io');
   if (io) {
+    const custId = (order.customerId?._id || order.customerId)?.toString();
+    const effectiveRiderName = isAdmin
+      ? (claimedOrder.riderId?.name || 'Admin')
+      : rider.name;
     const rooms = [
-      order.customerId?._id ? `user_${order.customerId._id}` : null,
+      custId ? `user_${custId}` : null,
       order.restaurantId?._id ? `restaurant_${order.restaurantId._id}` : null,
       `order_${order.orderId}`
     ].filter(Boolean);
@@ -1129,65 +1232,77 @@ async function applyRiderOrderTransition({ req, res, status, otp, note, lat, lng
     emitSocket(io, rooms, 'order_delivery_status_updated', {
       orderId: order.orderId,
       orderMongoId: order._id,
-      status,
+      status: targetStatus,
       previousStatus,
-      riderId: rider._id,
-      riderName: rider.name,
+      riderId: targetRiderId,
+      riderName: effectiveRiderName,
       customerId: order.customerId?._id,
       restaurantId: order.restaurantId?._id,
       estimatedDeliveryMinutes: order.estimatedDeliveryMinutes ?? 30,
       orderConfirmedAt: order.orderConfirmedAt || null,
       paymentStatus: order.paymentStatus,
       pickupOtpVerified: Boolean(order.deliveryInfo?.pickupOtpVerified),
-      note,
+      deliveryOtpVerified: Boolean(order.deliveryInfo?.deliveryOtpVerified),
+      note: resolvedNote,
       timestamp: new Date()
     });
 
     const statusPayload = {
       _id: order._id,
       orderId: order.orderId,
-      status,
+      status: targetStatus,
       estimatedDeliveryMinutes: order.estimatedDeliveryMinutes ?? 30,
       orderConfirmedAt: order.orderConfirmedAt || null,
       paymentStatus: order.paymentStatus,
       paymentMethod: order.paymentMethod,
-      riderId: rider._id,
+      riderId: targetRiderId,
       pickupOtpVerified: Boolean(order.deliveryInfo?.pickupOtpVerified),
+      deliveryOtpVerified: Boolean(order.deliveryInfo?.deliveryOtpVerified),
       timestamp: new Date()
     };
     emitSocket(io, rooms, 'order_status_changed', statusPayload);
     emitSocket(io, rooms, 'order_status_update', statusPayload);
 
-    if (status === 'picked_up' && order.restaurantId?._id) {
+    if (generatedDeliveryOtp && custId) {
+      io.to(`user_${custId}`).emit('order_delivery_otp_ready', {
+        orderId: order.orderId,
+        orderMongoId: order._id,
+        deliveryOtp: generatedDeliveryOtp,
+        generatedAt: generatedDeliveryOtpAt || now,
+      });
+    }
+
+    if (targetStatus === 'picked_up' && order.restaurantId?._id) {
       io.to(`restaurant_${order.restaurantId._id}`).emit('order_pickup_verified', {
         orderId: order.orderId,
         orderMongoId: order._id,
-        riderId: rider._id,
-        riderName: rider.name,
+        riderId: targetRiderId,
+        riderName: effectiveRiderName,
         pickedUpAt: order.deliveryInfo.pickedUpAt,
         timestamp: new Date()
       });
     }
 
-    const custPaymentId = (order.customerId?._id || order.customerId)?.toString();
-    if (status === 'delivered' && ['cod', 'cash_on_delivery'].includes(order.paymentMethod) && custPaymentId) {
-      io.to(`user_${custPaymentId}`).emit('payment_update', {
+    if (targetStatus === 'delivered' && ['cod', 'cash_on_delivery'].includes(order.paymentMethod) && custId) {
+      io.to(`user_${custId}`).emit('payment_update', {
         orderId: order.orderId,
         paymentStatus: 'paid'
       });
     }
   }
 
-  const sanitizedOrder = stripPickupOtp(order.toObject());
+  const sanitizedOrder = stripRiderOrderOtps(order.toObject());
   return res.json({
     success: true,
     message:
-      status === 'picked_up'
+      targetStatus === 'picked_up'
         ? 'Pickup OTP verified and order picked up'
-        : 'Order status updated successfully',
+        : targetStatus === 'delivered'
+          ? 'Order delivered successfully'
+          : 'Order status updated successfully',
     data: {
       order: sanitizedOrder,
-      ...(status === 'delivered' && { earnings: order.deliveryInfo.riderEarnings })
+      ...(targetStatus === 'delivered' && { earnings: order.deliveryInfo?.riderEarnings })
     }
   });
 }
@@ -1199,6 +1314,7 @@ exports.pickupOrderWithOtp = async (req, res, next) => {
     await applyRiderOrderTransition({
       req,
       res,
+      next,
       status: 'picked_up',
       otp: otp ?? pickupOtp,
       note,
@@ -1210,16 +1326,31 @@ exports.pickupOrderWithOtp = async (req, res, next) => {
   }
 };
 
+// ✅ Verify Delivery OTP & Mark Order Delivered (POST /api/v1/rider/orders/:orderId/deliver)
+exports.deliverOrderWithOtp = async (req, res, next) => {
+  try {
+    await applyRiderOrderTransition({
+      req,
+      res,
+      next,
+      statusOverride: 'delivered',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // ✅ Update Order Delivery Status
 exports.updateOrderStatusByRider = async (req, res, next) => {
   try {
-    const { note, lat, lng, otp, pickupOtp } = req.body;
+    const { note, lat, lng, otp, pickupOtp, deliveryOtp } = req.body;
     const status = typeof req.body.status === 'string' ? req.body.status.toLowerCase().trim() : req.body.status;
     await applyRiderOrderTransition({
       req,
       res,
+      next,
       status,
-      otp: otp ?? pickupOtp,
+      otp: status === 'delivered' ? (otp ?? deliveryOtp) : (otp ?? pickupOtp),
       note,
       lat,
       lng,
@@ -1280,7 +1411,7 @@ exports.getCurrentOrders = async (req, res, next) => {
           phone: "",
         };
       }
-      return obj;
+      return stripRiderOrderOtps(obj);
     });
 
     res.json({
@@ -1380,7 +1511,7 @@ exports.getRiderHistory = async (req, res, next) => {
           phone: "",
         };
       }
-      return obj;
+      return stripRiderOrderOtps(obj);
     });
 
     const totalPages = Math.ceil(total / limitNum) || 1;

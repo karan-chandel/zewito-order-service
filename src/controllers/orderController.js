@@ -27,7 +27,7 @@ const {
 } = require("../services/orderAnalyticsService");
 const { createNotification, createRestaurantNotifications } = require('../utils/notificationHelper');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
-const { ensureOrderPickupOtp, stripPickupOtp } = require('../utils/pickupOtp');
+const { ensureOrderPickupOtp, stripPickupOtp, stripDeliveryOtp } = require('../utils/pickupOtp');
 const { AUTH_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require('../config/config');
 const {
   isValidCoord,
@@ -46,7 +46,29 @@ const {
   resolveRoutePolyline,
   claimCouponAndBuildOfferSnapshot,
   releaseClaimedCoupon,
+  validateCodOrderLimit,
 } = require('../services/orderPricingService');
+
+const DELIVERY_OTP_ACTIVE_STATUSES = ['picked_up', 'out_for_delivery', 'arrived_at_location'];
+
+function isDeliveryOtpViewer(req) {
+  return Boolean(req?.admin || ['customer', 'admin', 'super_admin'].includes(req?.user?.role));
+}
+
+function applyOrderOtpVisibility(orderObj, req) {
+  if (req?.user?.role === 'restaurant') {
+    orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
+  } else {
+    stripPickupOtp(orderObj);
+  }
+
+  const deliveryOtpValue = orderObj.deliveryInfo?.deliveryOtp || null;
+  stripDeliveryOtp(orderObj);
+  if (isDeliveryOtpViewer(req) && DELIVERY_OTP_ACTIVE_STATUSES.includes(orderObj.status)) {
+    orderObj.deliveryOtp = deliveryOtpValue;
+  }
+  return orderObj;
+}
 
 // Helper to emit socket events safely
 function emitSocket(io, rooms = [], event, data) {
@@ -299,6 +321,20 @@ exports.createOrder = async (req, res, next) => {
       distanceKm: initialDistanceKm,
       pricingSummary: validationResult.pricingSummary || null,
     });
+
+    const codLimitCheck = validateCodOrderLimit({
+      paymentMethod,
+      finalAmount,
+    });
+    if (!codLimitCheck.allowed) {
+      return res.status(400).json({
+        success: false,
+        error: codLimitCheck.message,
+        reason: "COD_LIMIT_EXCEEDED",
+        maxCodAmount: codLimitCheck.maxCodAmount,
+        finalAmount: codLimitCheck.finalAmount,
+      });
+    }
 
     // ── 3. Atomic Offer-Guard Lock + Coupon Claim + Immutable Order Persistence ─
     const needsPerUserOfferLock = Boolean(
@@ -762,6 +798,8 @@ exports.getMyOrders = async (req, res, next) => {
 
     if (req.user.role === 'restaurant') {
       ordersQuery = ordersQuery.select('+deliveryInfo.pickupOtp');
+    } else if (isDeliveryOtpViewer(req)) {
+      ordersQuery = ordersQuery.select('+deliveryInfo.deliveryOtp');
     }
 
     const orders = await ordersQuery;
@@ -818,11 +856,7 @@ exports.getMyOrders = async (req, res, next) => {
       orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
       enrichOrderTiming(orderObj);
       normalizeOrderBillDetails(orderObj);
-      if (req.user.role === 'restaurant') {
-        orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
-      } else {
-        stripPickupOtp(orderObj);
-      }
+      applyOrderOtpVisibility(orderObj, req);
       return orderObj;
     });
 
@@ -920,6 +954,8 @@ async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = f
 
   if (req.user.role === "restaurant") {
     orderQuery = orderQuery.select("+deliveryInfo.pickupOtp");
+  } else if (isDeliveryOtpViewer(req)) {
+    orderQuery = orderQuery.select("+deliveryInfo.deliveryOtp");
   }
 
   const order = await orderQuery;
@@ -994,11 +1030,7 @@ async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = f
   orderObj.deliveryProgress = calculateDeliveryProgress(orderObj.status);
   enrichOrderTiming(orderObj);
   const billSummary = normalizeOrderBillDetails(orderObj);
-  if (req.user.role === "restaurant") {
-    orderObj.pickupOtp = orderObj.deliveryInfo?.pickupOtp || null;
-  } else {
-    stripPickupOtp(orderObj);
-  }
+  applyOrderOtpVisibility(orderObj, req);
 
   return res.json({
     success: true,
@@ -1309,6 +1341,7 @@ exports.updateOrderStatus = async (req, res, next) => {
     } else {
       stripPickupOtp(orderObj);
     }
+    stripDeliveryOtp(orderObj);
 
     const io = req.app.get('io');
     if (io) {
@@ -1344,6 +1377,74 @@ exports.updateOrderStatus = async (req, res, next) => {
 
       emitSocket(io, statusRooms, "order_status_changed", payload);
       emitSocket(io, statusRooms, "order_status_update", payload);
+
+      if (statusChanged && status === 'preparing') {
+        try {
+          const routeSnapshot = buildRoute(orderObj);
+          const rLat = routeSnapshot?.restaurantLocation?.lat;
+          const rLng = routeSnapshot?.restaurantLocation?.lng;
+          if (isValidCoord(rLat, rLng)) {
+            const nearbyRiders = await logisticsClient
+              .getNearbyRiders({ lat: rLat, lng: rLng, radiusKm: 5 })
+              .catch(() => []);
+            const rejectedSet = new Set(
+              (updatedOrder.rejectedByRiders || []).map((id) => String(id))
+            );
+            const distanceByRiderId = new Map();
+            const candidateRiderIds = [];
+            for (const entry of nearbyRiders) {
+              const rawId = entry?.riderId || entry?._id || entry?.id;
+              if (!rawId) continue;
+              const idStr = String(rawId);
+              if (!mongoose.Types.ObjectId.isValid(idStr) || rejectedSet.has(idStr)) continue;
+              if (!distanceByRiderId.has(idStr)) {
+                candidateRiderIds.push(new mongoose.Types.ObjectId(idStr));
+                const distNum = Number(entry?.distanceKm);
+                distanceByRiderId.set(idStr, Number.isFinite(distNum) ? distNum : 0);
+              }
+            }
+
+            if (candidateRiderIds.length > 0) {
+              const matchedRiders = await Rider.find({
+                _id: { $in: candidateRiderIds },
+                isOnline: true,
+                isAvailable: true,
+                isActive: { $ne: false },
+                $or: [{ isVerified: true }, { verificationStatus: 'approved' }],
+              })
+                .select('_id')
+                .lean();
+
+              const cLat = routeSnapshot?.customerLocation?.lat;
+              const cLng = routeSnapshot?.customerLocation?.lng;
+              const tripDistanceKm =
+                rLat && rLng && cLat && cLng ? calculateDistance(rLat, rLng, cLat, cLng) : 2.0;
+              const estimatedEarning = calculateDeliveryEarnings(tripDistanceKm, updatedOrder.finalAmount);
+
+              for (const matchedRider of matchedRiders) {
+                const idStr = String(matchedRider._id);
+                io.to(`rider_${idStr}`).emit("order:preparing_alert", {
+                  _id: updatedOrder._id,
+                  resourceId: updatedOrder._id,
+                  orderId: updatedOrder.orderId,
+                  restaurantName: updatedOrder.restaurantId?.name || "Restaurant",
+                  restaurantAddress: routeSnapshot?.restaurantLocation?.address || "",
+                  customerAddress: routeSnapshot?.customerLocation?.address || "",
+                  pickupDistanceKm: distanceByRiderId.get(idStr) ?? 0,
+                  tripDistanceKm,
+                  estimatedEarning,
+                  estimatedDeliveryMinutes: updatedOrder.estimatedDeliveryMinutes ?? 30,
+                  canAccept: false,
+                  stage: "preparing",
+                  timestamp: new Date(),
+                });
+              }
+            }
+          }
+        } catch (preAlertErr) {
+          console.warn("⚠️ [PreparingPreAlert] Non-blocking alert failed:", preAlertErr.message);
+        }
+      }
 
       if (status === 'ready_for_pickup') {
         io.to("riders_room").emit("ready_for_pickup", payload);
@@ -1702,6 +1803,7 @@ exports.assignRider = async (req, res, next) => {
 
     const orderData = order.toObject();
     orderData.pickupOtp = pickupOtp;
+    stripDeliveryOtp(orderData);
 
     res.json({
       success: true,

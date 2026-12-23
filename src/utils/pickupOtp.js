@@ -52,9 +52,41 @@ function stripPickupOtp(orderObj) {
   return orderObj;
 }
 
+/**
+ * Ensures `order.deliveryInfo.deliveryOtp` is populated (or regenerated when
+ * `forceRegenerate` is true). Returns the active customer handover OTP string.
+ */
+function ensureOrderDeliveryOtp(order, forceRegenerate = false) {
+  order.deliveryInfo = order.deliveryInfo || {};
+  if (forceRegenerate || !order.deliveryInfo.deliveryOtp) {
+    order.deliveryInfo.deliveryOtp = generatePickupOtp();
+    order.deliveryInfo.deliveryOtpGeneratedAt = new Date();
+    order.deliveryInfo.deliveryOtpVerified = false;
+    order.deliveryInfo.deliveryOtpVerifiedAt = null;
+  }
+  return order.deliveryInfo.deliveryOtp;
+}
+
+/**
+ * Strips `deliveryOtp` and `deliveryInfo.deliveryOtp` from serialized order objects
+ * so riders, restaurants, and terminal-state responses do not expose the handover OTP.
+ */
+function stripDeliveryOtp(orderObj) {
+  if (!orderObj || typeof orderObj !== "object") return orderObj;
+  if ("deliveryOtp" in orderObj) {
+    delete orderObj.deliveryOtp;
+  }
+  if (orderObj.deliveryInfo && typeof orderObj.deliveryInfo === "object") {
+    delete orderObj.deliveryInfo.deliveryOtp;
+  }
+  return orderObj;
+}
+
 module.exports = {
   generatePickupOtp,
   ensureOrderPickupOtp,
   verifyOtpConstantTime,
   stripPickupOtp,
+  ensureOrderDeliveryOtp,
+  stripDeliveryOtp,
 };
