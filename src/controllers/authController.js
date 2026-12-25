@@ -813,17 +813,63 @@ exports.rateRider = async (req, res, next) => {
 };
 
 // ✅ Add Address
-/**
- * Parses and validates an optional (latitude, longitude) pair; rejects NaN, out-of-range, or (0, 0).
- */
-function parseOptionalAddressCoords(latitude, longitude) {
-  const hasLat = latitude !== undefined && latitude !== null && latitude !== "";
-  const hasLng = longitude !== undefined && longitude !== null && longitude !== "";
-  if (!hasLat && !hasLng) {
-    return { provided: false, valid: true, lat: undefined, lng: undefined };
+const VALID_ADDRESS_SOURCES = ["gps", "pin_drag", "manual_search", "pincode"];
+
+function parseOptionalAccuracyMeters(raw) {
+  if (raw === undefined || raw === null || raw === "" || typeof raw === "boolean") {
+    return null;
   }
-  const nLat = Number(latitude);
-  const nLng = Number(longitude);
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.round(Math.min(num, 100000) * 10) / 10;
+}
+
+function normalizeAddressLocationSource(raw, fallback = "gps") {
+  if (typeof raw !== "string") return fallback;
+  const norm = raw.trim().toLowerCase();
+  return VALID_ADDRESS_SOURCES.includes(norm) ? norm : fallback;
+}
+
+function deriveAddressConfidence({ hasCoordinates = true, accuracyMeters = null, locationSource = "gps" } = {}) {
+  if (!hasCoordinates) return "low";
+  if (locationSource === "pin_drag") return "high";
+  if (typeof accuracyMeters === "number" && Number.isFinite(accuracyMeters)) {
+    if (accuracyMeters <= 50) return "high";
+    if (accuracyMeters <= 150) return "medium";
+    return "low";
+  }
+  if (locationSource === "pincode") return "low";
+  return "medium";
+}
+
+/**
+ * Parses and validates an address coordinate pair from body fields or coordinates object.
+ */
+function parseOptionalAddressCoords(latitude, longitude, body = {}) {
+  const rawLat =
+    latitude !== undefined
+      ? latitude
+      : body.lat !== undefined
+        ? body.lat
+        : body.coordinates?.lat !== undefined
+          ? body.coordinates.lat
+          : body.coordinates?.latitude;
+  const rawLng =
+    longitude !== undefined
+      ? longitude
+      : body.lng !== undefined
+        ? body.lng
+        : body.coordinates?.lng !== undefined
+          ? body.coordinates.lng
+          : body.coordinates?.longitude;
+
+  const hasLat = rawLat !== undefined && rawLat !== null && rawLat !== "";
+  const hasLng = rawLng !== undefined && rawLng !== null && rawLng !== "";
+  if (!hasLat && !hasLng) {
+    return { provided: false, valid: false, lat: undefined, lng: undefined };
+  }
+  const nLat = Number(rawLat);
+  const nLng = Number(rawLng);
   const valid =
     hasLat &&
     hasLng &&
@@ -854,6 +900,9 @@ exports.addAddress = async (req, res, next) => {
       pincode,
       latitude,
       longitude,
+      accuracy,
+      accuracyMeters: rawAccuracyMeters,
+      locationSource,
       isDefault,
       receiverName,
       receiverPhone,
@@ -867,15 +916,29 @@ exports.addAddress = async (req, res, next) => {
       });
     }
 
-    const coordCheck = parseOptionalAddressCoords(latitude, longitude);
-    if (!coordCheck.valid) {
+    const coordCheck = parseOptionalAddressCoords(latitude, longitude, req.body);
+    const allowCoordinateless = process.env.ALLOW_COORDINATELESS_ADDRESS === "true";
+    if ((coordCheck.provided && !coordCheck.valid) || (!coordCheck.provided && !allowCoordinateless)) {
       return res.status(400).json({
         success: false,
+        reason: "DELIVERY_COORDINATES_REQUIRED",
         error: "Valid non-zero latitude and longitude coordinates are required",
       });
     }
     const parsedLat = coordCheck.lat;
     const parsedLng = coordCheck.lng;
+    const parsedAccuracy = parseOptionalAccuracyMeters(
+      rawAccuracyMeters !== undefined ? rawAccuracyMeters : accuracy
+    );
+    const normalizedSource = normalizeAddressLocationSource(
+      locationSource,
+      coordCheck.valid ? "gps" : "pincode"
+    );
+    const locationConfidence = deriveAddressConfidence({
+      hasCoordinates: coordCheck.valid,
+      accuracyMeters: parsedAccuracy,
+      locationSource: normalizedSource,
+    });
 
     let customer = await Customer.findById(userId);
     if (!customer) {
@@ -896,7 +959,7 @@ exports.addAddress = async (req, res, next) => {
       if (parsedLat !== undefined && addr.latitude !== undefined && addr.longitude !== undefined) {
         return Math.abs(addr.latitude - parsedLat) < 0.0005 && Math.abs(addr.longitude - parsedLng) < 0.0005;
       }
-      return true;
+      return parsedLat === undefined && addr.latitude === undefined && addr.longitude === undefined;
     });
 
     if (duplicateAddr) {
@@ -912,6 +975,9 @@ exports.addAddress = async (req, res, next) => {
         duplicateAddr.latitude = parsedLat;
         duplicateAddr.longitude = parsedLng;
       }
+      duplicateAddr.accuracyMeters = parsedAccuracy;
+      duplicateAddr.locationSource = normalizedSource;
+      duplicateAddr.locationConfidence = locationConfidence;
       await customer.save();
       return res.status(200).json({
         success: true,
@@ -943,6 +1009,9 @@ exports.addAddress = async (req, res, next) => {
       pincode: normPin,
       latitude: parsedLat,
       longitude: parsedLng,
+      accuracyMeters: parsedAccuracy,
+      locationSource: normalizedSource,
+      locationConfidence,
       isDefault: shouldBeDefault,
       receiverName: (receiverName || "").trim(),
       receiverPhone: (receiverPhone || "").trim(),
@@ -993,11 +1062,23 @@ exports.updateAddress = async (req, res, next) => {
       pincode,
       latitude,
       longitude,
+      accuracy,
+      accuracyMeters: rawAccuracyMeters,
+      locationSource,
       isDefault,
       receiverName,
       receiverPhone,
       deliveryInstructions,
     } = req.body;
+
+    const coordCheck = parseOptionalAddressCoords(latitude, longitude, req.body);
+    if (coordCheck.provided && !coordCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        reason: "DELIVERY_COORDINATES_REQUIRED",
+        error: "Valid non-zero latitude and longitude coordinates are required",
+      });
+    }
 
     if (type !== undefined) {
       address.type = ["home", "work", "other"].includes(type?.toLowerCase()) ? type.toLowerCase() : "other";
@@ -1010,16 +1091,36 @@ exports.updateAddress = async (req, res, next) => {
     if (city !== undefined) address.city = city.trim();
     if (state !== undefined) address.state = state.trim();
     if (pincode !== undefined) address.pincode = String(pincode).trim();
-    const coordCheck = parseOptionalAddressCoords(latitude, longitude);
-    if (!coordCheck.valid) {
-      return res.status(400).json({
-        success: false,
-        error: "Valid non-zero latitude and longitude coordinates are required",
-      });
-    }
-    if (coordCheck.provided) {
+    if (coordCheck.provided && coordCheck.valid) {
       address.latitude = coordCheck.lat;
       address.longitude = coordCheck.lng;
+    }
+    const hasCoordinates =
+      Number.isFinite(address.latitude) &&
+      Number.isFinite(address.longitude) &&
+      !(Math.abs(address.latitude) <= 0.0001 && Math.abs(address.longitude) <= 0.0001);
+    if (rawAccuracyMeters !== undefined || accuracy !== undefined) {
+      address.accuracyMeters = parseOptionalAccuracyMeters(
+        rawAccuracyMeters !== undefined ? rawAccuracyMeters : accuracy
+      );
+    }
+    if (locationSource !== undefined) {
+      address.locationSource = normalizeAddressLocationSource(
+        locationSource,
+        address.locationSource || (hasCoordinates ? "gps" : "pincode")
+      );
+    }
+    if (
+      coordCheck.provided ||
+      rawAccuracyMeters !== undefined ||
+      accuracy !== undefined ||
+      locationSource !== undefined
+    ) {
+      address.locationConfidence = deriveAddressConfidence({
+        hasCoordinates,
+        accuracyMeters: address.accuracyMeters ?? null,
+        locationSource: address.locationSource || (hasCoordinates ? "gps" : "pincode"),
+      });
     }
     if (receiverName !== undefined) address.receiverName = (receiverName || "").trim();
     if (receiverPhone !== undefined) address.receiverPhone = (receiverPhone || "").trim();
