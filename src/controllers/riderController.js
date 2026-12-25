@@ -3,6 +3,8 @@ const User = require('../models/User');
 const Rider = require('../models/Rider');
 const Order = require('../models/Order');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
+const { calculateHaversineKm } = require('../utils/deliveryFeePolicy');
+const { releaseClaimedCoupon } = require('../services/orderPricingService');
 const {
   generatePickupOtp,
   verifyOtpConstantTime,
@@ -20,6 +22,8 @@ const { uploadBufferToCloudinary } = require('../middlewares/upload');
 const {
   normalizeAccuracyMeters,
   deriveGpsConfidence,
+  getCachedOrderTracking,
+  getCachedRiderPosition,
   recordRiderLocation,
   shouldPersistToDb,
 } = require('../utils/redisTracking');
@@ -749,7 +753,7 @@ exports.acceptOrder = async (req, res, next) => {
     );
 
     if (!claimedRider) {
-      const existingLocalRider = await Rider.findById(rider._id).select('isAvailable currentOrder').lean();
+      const existingLocalRider = await Rider.findById(rider._id).select('isAvailable currentOrder updatedAt').lean();
       const hasActiveOrder = await Order.exists({
         riderId: rider._id,
         status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
@@ -785,12 +789,22 @@ exports.acceptOrder = async (req, res, next) => {
           { upsert: true, new: true }
         );
       } else {
-        // Heal stale local Rider lock when no active order actually exists
-        claimedRider = await Rider.findOneAndUpdate(
-          { _id: rider._id },
-          { $set: { isAvailable: false, currentOrder: null } },
-          { new: true }
-        );
+        // Heal only genuinely stale locks; block concurrent in-flight accept calls while currentOrder is null
+        const staleCutoff = new Date(Date.now() - 15000);
+        const canHealLock =
+          Boolean(existingLocalRider.currentOrder) ||
+          (existingLocalRider.updatedAt && new Date(existingLocalRider.updatedAt) < staleCutoff);
+        if (canHealLock) {
+          claimedRider = await Rider.findOneAndUpdate(
+            {
+              _id: rider._id,
+              isAvailable: existingLocalRider.isAvailable,
+              currentOrder: existingLocalRider.currentOrder ?? null,
+            },
+            { $set: { isAvailable: false, currentOrder: null } },
+            { new: true }
+          );
+        }
       }
 
       if (!claimedRider) {
@@ -965,6 +979,55 @@ const RIDER_ALLOWED_FROM = {
   failed: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'],
 };
 
+/**
+ * Validates that a rider marking `arrived_at_location` is within the drop-off geofence
+ * when live rider and customer coordinates are available (bypassed cleanly if disabled).
+ */
+function evaluateArrivalGeofence({
+  riderLat,
+  riderLng,
+  customerLat,
+  customerLng,
+  accuracyMeters = null,
+  maxDistanceMeters,
+} = {}) {
+  if (process.env.ENABLE_ARRIVAL_GEOFENCE === 'false') {
+    return { allowed: true, distanceMeters: null, maxAllowedMeters: null };
+  }
+  const configuredMax = Number(
+    maxDistanceMeters !== undefined ? maxDistanceMeters : process.env.ARRIVAL_GEOFENCE_METERS || 200
+  );
+  if (!Number.isFinite(configuredMax) || configuredMax <= 0) {
+    return { allowed: true, distanceMeters: null, maxAllowedMeters: null };
+  }
+
+  const rLat = Number(riderLat);
+  const rLng = Number(riderLng);
+  const cLat = Number(customerLat);
+  const cLng = Number(customerLng);
+  if (!isValidCoord(rLat, rLng) || !isValidCoord(cLat, cLng)) {
+    return { allowed: true, distanceMeters: null, maxAllowedMeters: configuredMax };
+  }
+
+  const distanceKm = calculateHaversineKm(rLat, rLng, cLat, cLng);
+  const distanceMeters = Math.round(distanceKm * 1000);
+  if (distanceMeters > configuredMax) {
+    const lowGpsHint =
+      typeof accuracyMeters === 'number' && Number.isFinite(accuracyMeters) && accuracyMeters > 150
+        ? ` Your GPS accuracy is currently ±${Math.round(accuracyMeters)}m; move outdoors for a better signal.`
+        : '';
+    return {
+      allowed: false,
+      reason: 'ARRIVAL_OUT_OF_GEOFENCE',
+      distanceMeters,
+      maxAllowedMeters: configuredMax,
+      message: `You appear to be ${distanceMeters}m away from the customer drop-off pin. Move within ${configuredMax}m to mark Arrived.${lowGpsHint}`,
+    };
+  }
+
+  return { allowed: true, distanceMeters, maxAllowedMeters: configuredMax };
+}
+
 async function applyRiderOrderTransition({ req, res, next, status, statusOverride, otp, note, lat, lng }) {
   const targetStatus = statusOverride || status;
   const effectiveNote = note !== undefined ? note : req.body?.note;
@@ -1051,6 +1114,58 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
       success: false,
       message: 'Order must be picked up with restaurant pickup OTP verification first.'
     });
+  }
+
+  if (targetStatus === 'arrived_at_location' && !isAdmin) {
+    const custLat =
+      existingOrder.deliveryAddress?.coordinates?.lat ??
+      existingOrder.deliveryAddress?.latitude ??
+      existingOrder.route?.customerLocation?.lat;
+    const custLng =
+      existingOrder.deliveryAddress?.coordinates?.lng ??
+      existingOrder.deliveryAddress?.longitude ??
+      existingOrder.route?.customerLocation?.lng;
+
+    let riderCheckLat = effectiveLat !== undefined ? Number(effectiveLat) : null;
+    let riderCheckLng = effectiveLng !== undefined ? Number(effectiveLng) : null;
+    let riderAccuracy = normalizeAccuracyMeters(req.body?.accuracyMeters ?? req.body?.accuracy);
+
+    if (!isValidCoord(riderCheckLat, riderCheckLng)) {
+      const [cachedOrderLoc, cachedRiderLoc] = await Promise.all([
+        getCachedOrderTracking(existingOrder.orderId).catch(() => null),
+        getCachedRiderPosition(String(rider._id)).catch(() => null),
+      ]);
+      const fallbackLoc =
+        (cachedRiderLoc && isValidCoord(Number(cachedRiderLoc.lat), Number(cachedRiderLoc.lng)) && cachedRiderLoc) ||
+        (cachedOrderLoc && isValidCoord(Number(cachedOrderLoc.lat), Number(cachedOrderLoc.lng)) && cachedOrderLoc) ||
+        (existingOrder.riderLocation && isValidCoord(Number(existingOrder.riderLocation.lat), Number(existingOrder.riderLocation.lng)) && existingOrder.riderLocation) ||
+        (rider.currentLocation && isValidCoord(Number(rider.currentLocation.lat), Number(rider.currentLocation.lng)) && rider.currentLocation) ||
+        null;
+      if (fallbackLoc) {
+        riderCheckLat = Number(fallbackLoc.lat);
+        riderCheckLng = Number(fallbackLoc.lng);
+        if (riderAccuracy === null && fallbackLoc.accuracyMeters !== undefined) {
+          riderAccuracy = normalizeAccuracyMeters(fallbackLoc.accuracyMeters);
+        }
+      }
+    }
+
+    const geofenceCheck = evaluateArrivalGeofence({
+      riderLat: riderCheckLat,
+      riderLng: riderCheckLng,
+      customerLat: custLat,
+      customerLng: custLng,
+      accuracyMeters: riderAccuracy,
+    });
+    if (!geofenceCheck.allowed) {
+      return res.status(400).json({
+        success: false,
+        reason: geofenceCheck.reason,
+        distanceMeters: geofenceCheck.distanceMeters,
+        maxAllowedMeters: geofenceCheck.maxAllowedMeters,
+        message: geofenceCheck.message,
+      });
+    }
   }
 
   if (
@@ -1230,6 +1345,10 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
 
     localRiderUpdate.$set = { isAvailable: true, currentOrder: null };
     localRiderUpdate.$inc = { cancelledDeliveries: 1 };
+    const couponToRelease = existingOrder.appliedOfferId || existingOrder.coupon?.couponId;
+    if (couponToRelease) {
+      await releaseClaimedCoupon(couponToRelease);
+    }
   }
 
   const tasks = [];
@@ -1587,3 +1706,5 @@ exports.rejectOrder = async (req, res, next) => {
     next(error);
   }
 };
+
+exports.evaluateArrivalGeofence = evaluateArrivalGeofence;

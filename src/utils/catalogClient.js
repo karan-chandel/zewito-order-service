@@ -312,29 +312,56 @@ const localValidateCart = async ({
       .map((a) => (typeof a === "string" ? a : a?.name || a?.title || a?.label || ""))
       .map((s) => String(s).trim())
       .filter(Boolean);
-    if (addonNames.length) {
-      for (const addonName of addonNames) {
-        const addonLower = addonName.toLowerCase();
-        let found = null;
-        for (const group of menuItem.addonGroups || []) {
-          const match = group.items?.find(
-            (i) => String(i.name || "").trim().toLowerCase() === addonLower
-          );
-          if (match) {
-            found = match;
-            break;
-          }
+    const seenAddonKeys = new Set();
+    const groupSelectionCounts = new Map();
+    for (const addonName of addonNames) {
+      const addonLower = addonName.toLowerCase();
+      if (seenAddonKeys.has(addonLower)) continue;
+      seenAddonKeys.add(addonLower);
+
+      let found = null;
+      let foundGroup = null;
+      for (const group of menuItem.addonGroups || []) {
+        const match = group.items?.find(
+          (i) => String(i.name || "").trim().toLowerCase() === addonLower
+        );
+        if (match) {
+          found = match;
+          foundGroup = group;
+          break;
         }
-        if (!found) {
-          return {
-            success: true,
-            isValid: false,
-            reason: "ADDON_NOT_FOUND",
-            message: `Selected addon "${addonName}" is not available for "${menuItem.name}"`,
-          };
-        }
-        unitPrice += found.price;
-        modifierSnapshots.push({ name: found.name, price: found.price });
+      }
+      if (!found) {
+        return {
+          success: true,
+          isValid: false,
+          reason: "ADDON_NOT_FOUND",
+          message: `Selected addon "${addonName}" is not available for "${menuItem.name}"`,
+        };
+      }
+      const groupTitle = String(foundGroup?.title || "Addon Group");
+      const nextCount = (groupSelectionCounts.get(groupTitle) || 0) + 1;
+      if (foundGroup?.multiple === false && nextCount > 1) {
+        return {
+          success: true,
+          isValid: false,
+          reason: "ADDON_MULTI_SELECT_NOT_ALLOWED",
+          message: `Only 1 selection is allowed in "${groupTitle}" for "${menuItem.name}"`,
+        };
+      }
+      groupSelectionCounts.set(groupTitle, nextCount);
+      unitPrice += found.price;
+      modifierSnapshots.push({ name: found.name, price: found.price });
+    }
+
+    for (const group of menuItem.addonGroups || []) {
+      if (group?.isRequired && !groupSelectionCounts.has(String(group.title || "Addon Group"))) {
+        return {
+          success: true,
+          isValid: false,
+          reason: "REQUIRED_ADDON_MISSING",
+          message: `Please select a required option in "${group.title || "Add-on"}" for "${menuItem.name}"`,
+        };
       }
     }
 

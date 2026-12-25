@@ -27,7 +27,12 @@ const {
 } = require("../services/orderAnalyticsService");
 const { createNotification, createRestaurantNotifications } = require('../utils/notificationHelper');
 const { calculateDistance, calculateDeliveryEarnings } = require('../utils/deliveryUtils');
-const { ensureOrderPickupOtp, stripPickupOtp, stripDeliveryOtp } = require('../utils/pickupOtp');
+const {
+  ensureOrderPickupOtp,
+  stripPickupOtp,
+  ensureOrderDeliveryOtp,
+  stripDeliveryOtp,
+} = require('../utils/pickupOtp');
 const { AUTH_SERVICE_URL, INTERNAL_SERVICE_SECRET } = require('../config/config');
 const {
   isValidCoord,
@@ -43,6 +48,8 @@ const {
   buildOrderItems,
   calculateOrderTotals,
   normalizeOrderBillDetails,
+  formatDistanceLabel,
+  computeLiveTrackingSnapshot,
   resolveRouteDetails,
   resolveRoutePolyline,
   claimCouponAndBuildOfferSnapshot,
@@ -252,7 +259,9 @@ exports.createOrder = async (req, res, next) => {
       items,
       couponCode,
       userId: req.user._id,
-      couponOptOut: Boolean(sameRestaurantCart?.couponOptOut && !req.body.couponCode),
+      couponOptOut: Boolean(
+        req.body.couponOptOut || (sameRestaurantCart?.couponOptOut && !req.body.couponCode)
+      ),
       deliveryLocation: deliveryLocationPre,
     });
 
@@ -581,6 +590,12 @@ exports.createOrder = async (req, res, next) => {
             items: [],
             totalAmount: 0,
             eligibleSubtotal: 0,
+            deliveryFee: 0,
+            baseDeliveryFee: 0,
+            deliverySubsidyAmount: 0,
+            deliverySubsidyBearer: "NONE",
+            rawTotal: 0,
+            roundOff: 0,
             finalAmount: 0,
             restaurantId: null,
             coupon: null,
@@ -592,13 +607,8 @@ exports.createOrder = async (req, res, next) => {
       );
       if (clearResult.modifiedCount === 0) {
         console.info("[OrderController] Cart changed during checkout; preserving newer cart.");
-      }
-      if (catalogClient.clearUserCart) {
-        catalogClient.clearUserCart(cartUserId, expectedCartUpdatedAt).then((cleared) => {
-          if (!cleared) {
-            console.info("[OrderController] Catalog cart no longer matches the checkout snapshot; it was not cleared.");
-          }
-        }).catch((err) =>
+      } else if (catalogClient.clearUserCart) {
+        catalogClient.clearUserCart(cartUserId, expectedCartUpdatedAt).catch((err) =>
           console.warn("[OrderController] Distributed Catalog clearCart notice:", err.message)
         );
       }
@@ -903,6 +913,8 @@ function pickValidRiderLocation(...candidates) {
         lat,
         lng,
         address: candidate.address || "",
+        accuracyMeters: candidate.accuracyMeters ?? null,
+        locationConfidence: candidate.locationConfidence ?? null,
         updatedAt: rawTs || null,
       };
       bestTs = parsedTs;
@@ -1015,10 +1027,48 @@ async function fetchAndFormatAuthorizedOrder(req, res, { includeOpeningHours = f
   const orderObj = order.toObject();
   const route = buildRoute(orderObj);
   if (route) {
+    route.distanceLabel = formatDistanceLabel(route.distance, {
+      isArrived: String(orderObj.status || "").toLowerCase() === "arrived_at_location",
+    });
     orderObj.route = route;
   }
 
   orderObj.currentRiderLocation = await resolveLiveRiderLocation(orderObj, rawRiderId);
+
+  const trackingStatus = String(orderObj.status || "").toLowerCase();
+  const hasRiderLoc = Boolean(
+    orderObj.currentRiderLocation &&
+      isValidCoord(Number(orderObj.currentRiderLocation.lat), Number(orderObj.currentRiderLocation.lng))
+  );
+  let liveRoadRoute = null;
+  if (
+    hasRiderLoc &&
+    ["assigned_to_rider", "picked_up", "out_for_delivery", "arrived_at_location"].includes(trackingStatus)
+  ) {
+    const legTarget =
+      trackingStatus === "assigned_to_rider"
+        ? route?.restaurantLocation
+        : route?.customerLocation;
+    if (legTarget && isValidCoord(Number(legTarget.lat), Number(legTarget.lng))) {
+      liveRoadRoute = await resolveRouteDetails(
+        {
+          lat: Number(orderObj.currentRiderLocation.lat),
+          lng: Number(orderObj.currentRiderLocation.lng),
+        },
+        { lat: Number(legTarget.lat), lng: Number(legTarget.lng) }
+      ).catch(() => null);
+    }
+  }
+
+  orderObj.liveTracking = computeLiveTrackingSnapshot({
+    status: orderObj.status,
+    route: orderObj.route || route,
+    restaurantLocation: route?.restaurantLocation || null,
+    customerLocation: route?.customerLocation || null,
+    currentRiderLocation: orderObj.currentRiderLocation,
+    liveRoadRoute,
+    estimatedDeliveryMinutes: orderObj.estimatedDeliveryMinutes,
+  });
 
   const singleDeliveryReceiver =
     orderObj.deliveryAddress?.receiverName ||
@@ -1070,7 +1120,7 @@ exports.updateOrderStatus = async (req, res, next) => {
 
     const validStatuses = [
       'confirmed', 'preparing', 'ready_for_pickup', 'out_for_delivery',
-      'delivered', 'cancelled', 'picked_up', 'assigned_to_rider'
+      'arrived_at_location', 'delivered', 'cancelled', 'picked_up', 'assigned_to_rider'
     ];
 
     if (hasStatusInput && !validStatuses.includes(status)) {
@@ -1199,8 +1249,10 @@ exports.updateOrderStatus = async (req, res, next) => {
       ensureOrderPickupOtp(order);
     }
 
-    if (status === 'picked_up')
+    if (status === 'picked_up') {
       order.deliveryInfo.pickedUpAt = new Date();
+      ensureOrderDeliveryOtp(order);
+    }
 
     if (status === 'assigned_to_rider')
       order.deliveryInfo.assignedAt = new Date();

@@ -21,14 +21,11 @@ if (REDIS_URL && REDIS_URL.trim() !== "") {
       lazyConnect: true,
       connectTimeout: 3000,
       retryStrategy: (times) => {
-        if (times > 2) {
-          if (!hasLoggedOffline) {
-            hasLoggedOffline = true;
-            console.warn("ℹ️ [Core Tracking Redis] Server offline. Operating in high-speed in-memory mode.");
-          }
-          return null; // Stop infinite reconnect loop
+        if (times === 3 && !hasLoggedOffline) {
+          hasLoggedOffline = true;
+          console.warn("ℹ️ [Core Tracking Redis] Server offline. Falling back to in-memory mode until Redis recovers.");
         }
-        return 1000;
+        return Math.min(times * 1000, 30000);
       },
     };
 
@@ -178,6 +175,7 @@ async function recordRiderLocation(data) {
         address,
         orderId: record.orderId,
         riderName,
+        status: record.orderId ? "online" : "available",
         speed: String(record.speed),
         heading: String(record.heading),
         accuracyMeters: accuracyMeters !== null ? String(accuracyMeters) : "",
@@ -387,9 +385,10 @@ function setupTrackingSubscriber(io) {
             timestamp: payload.updatedAt || new Date(),
           };
 
+          const emitter = io.local || io;
           targetRooms.forEach((room) => {
-            io.to(room).emit("rider_location_changed", fullPayload);
-            io.to(room).emit("rider_location_update", fullPayload);
+            emitter.to(room).emit("rider_location_changed", fullPayload);
+            emitter.to(room).emit("rider_location_update", fullPayload);
           });
         }
 
@@ -403,11 +402,12 @@ function setupTrackingSubscriber(io) {
             timestamp: payload.timestamp || new Date(),
           };
 
+          const emitter = io.local || io;
           targetRooms.forEach((room) => {
-            io.to(room).emit("order_status_changed", statusPayload);
-            io.to(room).emit("order_status_update", statusPayload);
+            emitter.to(room).emit("order_status_changed", statusPayload);
+            emitter.to(room).emit("order_status_update", statusPayload);
           });
-          io.to("admins_room").emit("order_status_changed", statusPayload);
+          emitter.to("admins_room").emit("order_status_changed", statusPayload);
         }
       } catch (e) {
         // Safe catch for malformed Pub/Sub payload

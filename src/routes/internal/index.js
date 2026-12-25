@@ -97,6 +97,12 @@ router.post("/rider-sync", async (req, res, next) => {
         "licenseNumber",
         "licensePhoto",
         "vehiclePhoto",
+        "panPhoto",
+        "profilePicture",
+        "bankAccountNumber",
+        "bankIFSC",
+        "aadharNumber",
+        "panNumber",
         "verificationStatus",
         "isProfileComplete",
         "isVerified",
@@ -348,7 +354,9 @@ router.post("/restaurant-sync", async (req, res, next) => {
         ...(Array.isArray(images) && images.length > 0 ? { images } : {}),
         ...(typeof isOpen === "boolean" ? { isOpen } : {}),
         ...(typeof isActive === "boolean" ? { isActive } : {}),
-        ...(deliveryTime !== undefined ? { deliveryTime: Number(deliveryTime) } : {}),
+        ...(deliveryTime !== undefined && deliveryTime !== null && Number.isFinite(parseInt(String(deliveryTime), 10))
+          ? { deliveryTime: parseInt(String(deliveryTime), 10) }
+          : {}),
         ...(minOrderAmount !== undefined ? { minOrderAmount: Number(minOrderAmount) } : {}),
         ...(deliveryFee !== undefined ? { deliveryFee: Number(deliveryFee) } : {}),
         ...(deliveryPricingMode ? { deliveryPricingMode } : {}),
@@ -444,7 +452,7 @@ router.get("/restaurants/:restaurantId/analytics", async (req, res, next) => {
         {
           $addFields: {
             effectiveDate: { $ifNull: ["$deliveredAt", "$createdAt"] },
-            revenueAmount: { $ifNull: ["$finalAmount", "$subtotal"] },
+            revenueAmount: { $ifNull: ["$subtotal", "$finalAmount"] },
           },
         },
         {

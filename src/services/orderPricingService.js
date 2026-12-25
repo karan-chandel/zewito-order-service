@@ -46,9 +46,9 @@ function encodePolyline(points = []) {
  * with a deterministic 2-point polyline fallback.
  */
 async function resolveRouteDetails(restCoords, custCoords) {
-  if (!restCoords || !custCoords) return { polyline: "", roadDistanceKm: null };
+  if (!restCoords || !custCoords) return { polyline: "", roadDistanceKm: null, durationMinutes: null };
   if (!isValidCoord(restCoords.lat, restCoords.lng) || !isValidCoord(custCoords.lat, custCoords.lng)) {
-    return { polyline: "", roadDistanceKm: null };
+    return { polyline: "", roadDistanceKm: null, durationMinutes: null };
   }
   const fallback = encodePolyline([
     [restCoords.lat, restCoords.lng],
@@ -56,7 +56,7 @@ async function resolveRouteDetails(restCoords, custCoords) {
   ]);
 
   if (process.env.ENABLE_OSRM_POLYLINE === "false" || process.env.NODE_ENV === "test") {
-    return { polyline: fallback, roadDistanceKm: null };
+    return { polyline: fallback, roadDistanceKm: null, durationMinutes: null };
   }
 
   try {
@@ -68,18 +68,147 @@ async function resolveRouteDetails(restCoords, custCoords) {
       const firstRoute = json?.routes?.[0];
       const geom = firstRoute?.geometry;
       const rawMeters = Number(firstRoute?.distance);
+      const rawDurationSec = Number(firstRoute?.duration);
       const roadDistanceKm =
         Number.isFinite(rawMeters) && rawMeters > 0
           ? Math.round((rawMeters / 1000) * 1000) / 1000
           : null;
+      const durationMinutes =
+        Number.isFinite(rawDurationSec) && rawDurationSec > 0
+          ? Math.max(1, Math.round(rawDurationSec / 60))
+          : null;
       if (typeof geom === "string" && geom.length > 0) {
-        return { polyline: geom, roadDistanceKm };
+        return { polyline: geom, roadDistanceKm, durationMinutes };
       }
     }
   } catch {
     // Non-blocking fallback to 2-point encoded polyline
   }
-  return { polyline: fallback, roadDistanceKm: null };
+  return { polyline: fallback, roadDistanceKm: null, durationMinutes: null };
+}
+
+/**
+ * Formats a distance in km into a human-friendly label (e.g. "At your doorstep", "350 m", "1.4 km").
+ * Avoids showing confusing "0.0 km" on short deliveries.
+ */
+function formatDistanceLabel(distanceKm, { isArrived = false } = {}) {
+  if (isArrived) return "At your doorstep";
+  if (distanceKm === null || distanceKm === undefined || distanceKm === "") return null;
+  const km = Number(distanceKm);
+  if (!Number.isFinite(km) || km < 0) return null;
+  if (km <= 0.05) return "At your doorstep";
+  if (km < 1) return `${Math.max(1, Math.round(km * 1000))} m`;
+  return `${Math.round(km * 10) / 10} km`;
+}
+
+/**
+ * Builds a Zomato-style stage-aware live tracking snapshot:
+ * - Pre-pickup: Restaurant -> Customer (or Rider -> Restaurant when assigned)
+ * - In-transit (`picked_up`, `out_for_delivery`, `arrived_at_location`): Rider -> Customer live leg
+ */
+function computeLiveTrackingSnapshot({
+  status,
+  route = null,
+  restaurantLocation = null,
+  customerLocation = null,
+  currentRiderLocation = null,
+  liveRoadRoute = null,
+  estimatedDeliveryMinutes = 30,
+} = {}) {
+  const normalizedStatus = String(status || "").toLowerCase();
+  const isArrived = normalizedStatus === "arrived_at_location";
+  const isTerminal = normalizedStatus === "delivered" || normalizedStatus === "cancelled";
+
+  const hasRider = Boolean(
+    currentRiderLocation &&
+      isValidCoord(Number(currentRiderLocation.lat), Number(currentRiderLocation.lng))
+  );
+  const restPoint = restaurantLocation || route?.restaurantLocation || null;
+  const custPoint = customerLocation || route?.customerLocation || null;
+  const hasRest = Boolean(restPoint && isValidCoord(Number(restPoint.lat), Number(restPoint.lng)));
+  const hasCust = Boolean(custPoint && isValidCoord(Number(custPoint.lat), Number(custPoint.lng)));
+
+  const isInTransit = ["picked_up", "out_for_delivery", "arrived_at_location"].includes(normalizedStatus);
+  const isAssignedToPickup = normalizedStatus === "assigned_to_rider";
+
+  let legType = "RESTAURANT_TO_CUSTOMER";
+  let origin = hasRest ? { lat: Number(restPoint.lat), lng: Number(restPoint.lng) } : null;
+  let destination = hasCust ? { lat: Number(custPoint.lat), lng: Number(custPoint.lng) } : null;
+
+  if (isInTransit && hasRider && hasCust) {
+    legType = "RIDER_TO_CUSTOMER";
+    origin = { lat: Number(currentRiderLocation.lat), lng: Number(currentRiderLocation.lng) };
+  } else if (isAssignedToPickup && hasRider && hasRest) {
+    legType = "RIDER_TO_RESTAURANT";
+    origin = { lat: Number(currentRiderLocation.lat), lng: Number(currentRiderLocation.lng) };
+    destination = { lat: Number(restPoint.lat), lng: Number(restPoint.lng) };
+  }
+
+  let remainingDistanceKm = null;
+  if (isTerminal) {
+    remainingDistanceKm = 0;
+  } else if (liveRoadRoute?.roadDistanceKm !== undefined && liveRoadRoute?.roadDistanceKm !== null) {
+    remainingDistanceKm = liveRoadRoute.roadDistanceKm;
+  } else if (legType === "RESTAURANT_TO_CUSTOMER" && route?.distance !== undefined && route?.distance !== null) {
+    remainingDistanceKm = Math.round(Number(route.distance) * 1000) / 1000;
+  } else if (origin && destination) {
+    remainingDistanceKm = calculateHaversineKm(origin.lat, origin.lng, destination.lat, destination.lng);
+  }
+
+  let etaMinutes = null;
+  if (!isTerminal) {
+    if (isArrived || (remainingDistanceKm !== null && remainingDistanceKm <= 0.05 && isInTransit)) {
+      etaMinutes = 0;
+    } else if (liveRoadRoute?.durationMinutes !== undefined && liveRoadRoute?.durationMinutes !== null) {
+      etaMinutes = liveRoadRoute.durationMinutes;
+    } else if (isInTransit && remainingDistanceKm !== null) {
+      etaMinutes = Math.max(1, Math.round((remainingDistanceKm / 20) * 60));
+    } else {
+      etaMinutes = parseDeliveryMinutes(estimatedDeliveryMinutes, 30);
+    }
+  }
+
+  const fallbackLegPolyline =
+    origin && destination
+      ? encodePolyline([
+          [origin.lat, origin.lng],
+          [destination.lat, destination.lng],
+        ])
+      : "";
+  const activePolyline =
+    legType === "RESTAURANT_TO_CUSTOMER"
+      ? route?.polyline || fallbackLegPolyline
+      : liveRoadRoute?.polyline || fallbackLegPolyline;
+
+  const distanceLabel = isTerminal
+    ? normalizedStatus === "delivered"
+      ? "Delivered"
+      : "Cancelled"
+    : formatDistanceLabel(remainingDistanceKm, {
+        isArrived: isArrived || (isInTransit && remainingDistanceKm !== null && remainingDistanceKm <= 0.05),
+      });
+
+  const etaLabel = isTerminal
+    ? distanceLabel
+    : etaMinutes === 0
+      ? "At your doorstep"
+      : etaMinutes !== null
+        ? `~${etaMinutes} min${etaMinutes === 1 ? "" : "s"} away`
+        : null;
+
+  return {
+    legType,
+    origin,
+    destination,
+    polyline: activePolyline,
+    remainingDistanceKm,
+    distanceLabel,
+    etaMinutes,
+    etaLabel,
+    arrivalGeofenceMeters: Number(process.env.ARRIVAL_GEOFENCE_METERS || 200),
+    riderAccuracyMeters: currentRiderLocation?.accuracyMeters ?? null,
+    riderLocationConfidence: currentRiderLocation?.locationConfidence ?? null,
+  };
 }
 
 /**
@@ -601,6 +730,8 @@ function validateCodOrderLimit({ paymentMethod, finalAmount, maxCodAmount } = {}
 module.exports = {
   roundCurrency,
   encodePolyline,
+  formatDistanceLabel,
+  computeLiveTrackingSnapshot,
   resolveRouteDetails,
   resolveRoutePolyline,
   calculateDeliveryProgress,

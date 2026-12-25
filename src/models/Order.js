@@ -71,7 +71,9 @@ const orderSchema = new mongoose.Schema({
       lng: Number,
       address: String
     },
-    polyline: String // For map rendering
+    polyline: String, // For map rendering
+    distance: { type: Number, default: null },
+    distanceLabel: { type: String, default: null }
   },
 
   items: [{

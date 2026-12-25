@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const IdempotencyKey = require("../models/IdempotencyKey");
+const Cart = require("../models/Cart");
 
 /**
  * Enterprise Idempotency & In-Flight Distributed Lock Middleware (TSK-203)
@@ -37,6 +38,21 @@ const idempotency = (options = {}) => {
       isFingerprintFallback = true;
       const addr = req.body?.deliveryAddress;
       const addrCoords = addr && typeof addr === "object" ? addr.coordinates || addr : null;
+      const bodyItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      let cartFingerprint = null;
+      if (bodyItems.length === 0) {
+        const currentCart = await Cart.findOne({ userId })
+          .select("updatedAt totalAmount items.menuItemId items.quantity")
+          .lean()
+          .catch(() => null);
+        if (currentCart) {
+          cartFingerprint = {
+            updatedAt: currentCart.updatedAt ? new Date(currentCart.updatedAt).getTime() : null,
+            totalAmount: currentCart.totalAmount ?? null,
+            count: Array.isArray(currentCart.items) ? currentCart.items.length : 0,
+          };
+        }
+      }
       const normalizedPayload = {
         userId: userId.toString(),
         restaurantId: req.body?.restaurantId || "",
@@ -51,7 +67,7 @@ const idempotency = (options = {}) => {
                 lng: addrCoords?.lng ?? addrCoords?.longitude ?? null,
               }
             : null,
-        items: (Array.isArray(req.body?.items) ? req.body.items : []).map((i) => ({
+        items: bodyItems.map((i) => ({
           id: i.menuItemId || i.itemId,
           qty: i.quantity,
           price: i.price,
@@ -62,6 +78,7 @@ const idempotency = (options = {}) => {
               ? i.addons.map((a) => (typeof a === "string" ? a : a?.name || "")).filter(Boolean).sort()
               : [],
         })),
+        cartFingerprint,
         paymentMethod: req.body?.paymentMethod || "",
       };
 

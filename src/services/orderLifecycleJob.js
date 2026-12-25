@@ -1,6 +1,7 @@
 const Order = require("../models/Order");
 const Rider = require("../models/Rider");
 const riderClient = require("../utils/riderClient");
+const logisticsClient = require("../utils/logisticsClient");
 const { releaseClaimedCoupon, enrichOrderTiming } = require("./orderPricingService");
 const {
   createNotification,
@@ -322,11 +323,49 @@ async function sweepOrderLifecycle({ io = null, now = new Date(), deps = {} } = 
       }
     }
 
+    const pendingLedgerOrders = await Order.find({
+      status: "delivered",
+      $or: [
+        { "deliveryInfo.payoutSource": "local-fallback" },
+        {
+          paymentMethod: { $in: ["cod", "cash_on_delivery", "cash"] },
+          "deliveryInfo.codLedgerSynced": false,
+        },
+      ],
+    })
+      .select("_id orderId riderId restaurantId deliveryAddress deliveryInfo route subtotal deliveryFee finalAmount paymentMethod createdAt deliveredAt")
+      .populate("riderId", "_id name phone vehicleType")
+      .sort({ deliveredAt: -1 })
+      .limit(10);
+
+    let ledgerReconciledCount = 0;
+    for (const staleOrder of pendingLedgerOrders) {
+      if (!staleOrder.riderId) continue;
+      const syncResult = await logisticsClient.processOrderDeliveryPayout(staleOrder, staleOrder.riderId).catch(() => null);
+      if (syncResult && syncResult.source === "zewito-logistics-service") {
+        const isCod = ["cod", "cash_on_delivery", "cash"].includes(
+          String(staleOrder.paymentMethod || "").toLowerCase()
+        );
+        await Order.updateOne(
+          { _id: staleOrder._id },
+          {
+            $set: {
+              "deliveryInfo.payoutSource": syncResult.source,
+              "deliveryInfo.riderEarnings": syncResult.totalPayout,
+              ...(isCod ? { "deliveryInfo.codLedgerSynced": Boolean(syncResult.codLedgerSynced) } : {}),
+            },
+          }
+        ).catch(() => {});
+        ledgerReconciledCount += 1;
+      }
+    }
+
     return {
       skipped: false,
       remindedCount,
       autoCancelledCount,
       overdueNotifiedCount,
+      ledgerReconciledCount,
     };
   } finally {
     sweepInFlight = false;

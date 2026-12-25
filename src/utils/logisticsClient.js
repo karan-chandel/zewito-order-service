@@ -196,6 +196,11 @@ const processOrderDeliveryPayout = async (order, rider) => {
       orderIncentive: 0,
       paymentMethod: order.paymentMethod || null,
       codCollectedAmount,
+      orderDate:
+        order.pickedUpAt ||
+        order.deliveryInfo?.pickedUpAt ||
+        order.createdAt ||
+        undefined,
       pickupLocation: restCoords
         ? { latitude: restCoords.lat, longitude: restCoords.lng }
         : undefined,

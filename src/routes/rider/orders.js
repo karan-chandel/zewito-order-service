@@ -6,9 +6,23 @@ const { auth, requireRole } = require('../../middlewares/auth');
 router.use(auth);
 
 const riderRoles = requireRole(['rider', 'admin', 'super_admin']);
+const RIDER_TRANSITION_STATUSES = new Set([
+  'picked_up',
+  'out_for_delivery',
+  'arrived_at_location',
+  'delivered',
+  'failed',
+]);
 const allowRestaurantStatusFallthrough = (req, res, next) => {
-  if (req.user?.role === 'restaurant') {
+  const role = req.user?.role;
+  if (role === 'restaurant') {
     return next('router');
+  }
+  if (role === 'admin' || role === 'super_admin') {
+    const requestedStatus = String(req.body?.status || '').toLowerCase().trim();
+    if (!requestedStatus || !RIDER_TRANSITION_STATUSES.has(requestedStatus)) {
+      return next('router');
+    }
   }
   return next();
 };
