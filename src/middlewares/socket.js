@@ -49,14 +49,11 @@ function initializeSocket(server) {
                 lazyConnect: true,
                 connectTimeout: 3000,
                 retryStrategy: (times) => {
-                    if (times > 2) {
-                        if (!hasLoggedNotice) {
-                            hasLoggedNotice = true;
-                            console.warn("ℹ️ [Redis Socket.io] Redis server offline. Operating in default single-node in-memory mode.");
-                        }
-                        return null; // Stop infinite reconnect loop
+                    if (times === 3 && !hasLoggedNotice) {
+                        hasLoggedNotice = true;
+                        console.warn("ℹ️ [Redis Socket.io] Redis server offline. Falling back to in-memory mode until Redis recovers.");
                     }
-                    return 1000;
+                    return Math.min(times * 1000, 30000);
                 }
             };
 

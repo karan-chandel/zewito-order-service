@@ -1555,16 +1555,28 @@ exports.updateOrderStatus = async (req, res, next) => {
         });
       }
 
-      const riders = await Rider.find({ isAvailable: true });
-      for (const rider of riders) {
-        await createNotification({
-          userId: rider._id,
-          title: 'New Pickup Available',
-          message: `Order #${updatedOrder.orderId} is ready for pickup`,
-          type: 'order',
-          data: { orderId: updatedOrder.orderId },
-          priority: 'high'
-        });
+      const rejectedIds = Array.isArray(updatedOrder.rejectedByRiders)
+        ? updatedOrder.rejectedByRiders
+        : [];
+      const riders = await Rider.find({
+        isAvailable: true,
+        isOnline: true,
+        isVerified: true,
+        ...(rejectedIds.length > 0 ? { _id: { $nin: rejectedIds } } : {}),
+      }).select('_id').lean();
+      if (riders.length > 0) {
+        await Promise.all(
+          riders.map((rider) =>
+            createNotification({
+              userId: rider._id,
+              title: 'New Pickup Available',
+              message: `Order #${updatedOrder.orderId} is ready for pickup`,
+              type: 'order',
+              data: { orderId: updatedOrder.orderId },
+              priority: 'high'
+            }).catch(() => null)
+          )
+        );
       }
     }
 

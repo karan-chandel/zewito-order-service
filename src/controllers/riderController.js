@@ -16,6 +16,42 @@ const {
 function stripRiderOrderOtps(orderObj) {
   return stripDeliveryOtp(stripPickupOtp(orderObj));
 }
+
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_LOCKOUT_MS = 10 * 60 * 1000;
+const otpFailureTracker = new Map();
+
+function checkOtpLockout(orderId, otpType) {
+  const key = `${otpType}:${String(orderId)}`;
+  const entry = otpFailureTracker.get(key);
+  if (!entry) return { locked: false };
+  if (Date.now() > entry.expiresAt) {
+    otpFailureTracker.delete(key);
+    return { locked: false };
+  }
+  if (entry.count >= OTP_MAX_ATTEMPTS) {
+    return { locked: true, retryAfterSec: Math.max(1, Math.ceil((entry.expiresAt - Date.now()) / 1000)) };
+  }
+  return { locked: false };
+}
+
+function recordOtpFailure(orderId, otpType) {
+  const key = `${otpType}:${String(orderId)}`;
+  const now = Date.now();
+  const prev = otpFailureTracker.get(key);
+  const nextCount = prev && now <= prev.expiresAt ? prev.count + 1 : 1;
+  if (otpFailureTracker.size >= 5000) {
+    for (const [k, v] of otpFailureTracker.entries()) {
+      if (now > v.expiresAt) otpFailureTracker.delete(k);
+    }
+  }
+  otpFailureTracker.set(key, { count: nextCount, expiresAt: now + OTP_LOCKOUT_MS });
+  return Math.max(0, OTP_MAX_ATTEMPTS - nextCount);
+}
+
+function clearOtpFailures(orderId, otpType) {
+  otpFailureTracker.delete(`${otpType}:${String(orderId)}`);
+}
 const logisticsClient = require('../utils/logisticsClient');
 const riderClient = require('../utils/riderClient');
 const { uploadBufferToCloudinary } = require('../middlewares/upload');
@@ -767,27 +803,35 @@ exports.acceptOrder = async (req, res, next) => {
       }
 
       if (!existingLocalRider) {
-        // Sync missing Rider shadow doc from zewito-rider-service when no active Core order exists
-        claimedRider = await Rider.findOneAndUpdate(
-          { _id: rider._id },
-          {
-            $setOnInsert: {
-              name: rider.name || `Rider_${String(rider.phone || '').slice(-4)}`,
-              phone: rider.phone,
-              email: rider.email || undefined,
-              vehicleType: rider.vehicleType || 'bike',
-              vehicleNo: rider.vehicleNo || 'NOT_SET',
-              licenseNumber: rider.licenseNumber || 'NOT_SET',
-              isVerified: Boolean(rider.isVerified),
-              verificationStatus: rider.verificationStatus || 'approved',
-              isOnline: Boolean(rider.isOnline),
-              isActive: rider.isActive !== false,
-              currentOrder: null,
+        // Sync missing Rider shadow doc atomically so concurrent first-time accepts cannot race
+        try {
+          claimedRider = await Rider.findOneAndUpdate(
+            { _id: rider._id, isAvailable: { $ne: false } },
+            {
+              $setOnInsert: {
+                name: rider.name || `Rider_${String(rider.phone || '').slice(-4)}`,
+                phone: rider.phone,
+                email: rider.email || undefined,
+                vehicleType: rider.vehicleType || 'bike',
+                vehicleNo: rider.vehicleNo || 'NOT_SET',
+                licenseNumber: rider.licenseNumber || 'NOT_SET',
+                isVerified: Boolean(rider.isVerified),
+                verificationStatus: rider.verificationStatus || 'approved',
+                isOnline: Boolean(rider.isOnline),
+                isActive: rider.isActive !== false,
+                currentOrder: null,
+              },
+              $set: { isAvailable: false },
             },
-            $set: { isAvailable: false },
-          },
-          { upsert: true, new: true }
-        );
+            { upsert: true, new: true }
+          );
+        } catch (upsertErr) {
+          if (upsertErr?.code === 11000) {
+            claimedRider = null;
+          } else {
+            throw upsertErr;
+          }
+        }
       } else {
         // Heal only genuinely stale locks; block concurrent in-flight accept calls while currentOrder is null
         const staleCutoff = new Date(Date.now() - 15000);
@@ -1100,12 +1144,25 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
       });
     }
 
+    const pickupLock = checkOtpLockout(existingOrder._id, 'pickup');
+    if (pickupLock.locked) {
+      return res.status(429).json({
+        success: false,
+        reason: 'OTP_ATTEMPTS_EXCEEDED',
+        retryAfterSec: pickupLock.retryAfterSec,
+        message: `Too many invalid Pickup OTP attempts. Try again in ${pickupLock.retryAfterSec}s or ask the restaurant to regenerate the OTP.`,
+      });
+    }
+
     if (!verifyOtpConstantTime(expectedOtp, providedOtp)) {
+      const remainingAttempts = recordOtpFailure(existingOrder._id, 'pickup');
       return res.status(400).json({
         success: false,
+        remainingAttempts,
         message: 'Invalid pickup OTP. Please verify with the restaurant.'
       });
     }
+    clearOtpFailures(existingOrder._id, 'pickup');
   } else if (
     ['out_for_delivery', 'arrived_at_location', 'delivered'].includes(targetStatus) &&
     (existingOrder.deliveryInfo?.pickupOtp && !existingOrder.deliveryInfo?.pickupOtpVerified)
@@ -1198,13 +1255,26 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
       });
     }
 
+    const deliveryLock = checkOtpLockout(existingOrder._id, 'delivery');
+    if (deliveryLock.locked) {
+      return res.status(429).json({
+        success: false,
+        reason: 'OTP_ATTEMPTS_EXCEEDED',
+        retryAfterSec: deliveryLock.retryAfterSec,
+        message: `Too many invalid Delivery OTP attempts. Try again in ${deliveryLock.retryAfterSec}s.`,
+      });
+    }
+
     if (!verifyOtpConstantTime(existingOrder.deliveryInfo.deliveryOtp, providedDeliveryOtp)) {
+      const remainingAttempts = recordOtpFailure(existingOrder._id, 'delivery');
       return res.status(400).json({
         success: false,
+        remainingAttempts,
         message: 'Invalid customer delivery OTP. Please ask the customer for the 4-digit delivery code.',
         reason: 'INVALID_DELIVERY_OTP',
       });
     }
+    clearOtpFailures(existingOrder._id, 'delivery');
     deliveryOtpVerifiedNow = true;
   }
 

@@ -255,7 +255,16 @@ router.post("/verify-user", async (req, res, next) => {
     } else {
       updates.push(User.findByIdAndUpdate(userId, { $set: { isVerified: Boolean(isVerified) } }));
       if (role === "rider") {
-        updates.push(Rider.findByIdAndUpdate(userId, { $set: { isVerified: Boolean(isVerified) } }));
+        const verifiedBool = Boolean(isVerified);
+        updates.push(
+          Rider.findByIdAndUpdate(userId, {
+            $set: {
+              isVerified: verifiedBool,
+              verificationStatus: verifiedBool ? "approved" : "rejected",
+              ...(!verifiedBool ? { isOnline: false, isAvailable: false } : {}),
+            },
+          })
+        );
       }
     }
 

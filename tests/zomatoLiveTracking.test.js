@@ -74,3 +74,67 @@ test("evaluateArrivalGeofence blocks arrived_at_location outside 200m and allows
   assert.equal(near.allowed, true);
   assert.ok(near.distanceMeters <= 200);
 });
+
+test("deliverOrderWithOtp enforces 5-attempt OTP brute-force lockout with HTTP 429", async () => {
+  const mongoose = require("mongoose");
+  const Order = require("../src/models/Order");
+  const riderClient = require("../src/utils/riderClient");
+  const riderController = require("../src/controllers/riderController");
+
+  const mockOrderId = new mongoose.Types.ObjectId();
+  const mockRiderId = new mongoose.Types.ObjectId();
+  const originalGetRider = riderClient.getRiderById;
+  const originalFindOne = Order.findOne;
+
+  const makeChain = (doc) => ({
+    select() { return this; },
+    populate() { return this; },
+    then(resolve, reject) { return Promise.resolve(doc).then(resolve, reject); },
+  });
+
+  riderClient.getRiderById = async () => ({ _id: mockRiderId, name: "Test Rider" });
+  Order.findOne = () =>
+    makeChain({
+      _id: mockOrderId,
+      orderId: "ORD_LOCK_TEST_1",
+      riderId: mockRiderId,
+      status: "arrived_at_location",
+      paymentMethod: "cod",
+      paymentStatus: "pending",
+      deliveryInfo: { pickupOtpVerified: true, deliveryOtp: "4821" },
+    });
+
+  try {
+    const runDeliver = async (otp) => {
+      const res = {
+        statusCode: 200,
+        body: null,
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+      };
+      await riderController.deliverOrderWithOtp(
+        {
+          params: { orderId: "ORD_LOCK_TEST_1" },
+          user: { _id: mockRiderId, role: "rider" },
+          body: { otp },
+        },
+        res,
+        () => {}
+      );
+      return res;
+    };
+
+    for (let i = 0; i < 5; i += 1) {
+      const failRes = await runDeliver("9999");
+      assert.equal(failRes.statusCode, 400);
+      assert.equal(failRes.body.reason, "INVALID_DELIVERY_OTP");
+    }
+
+    const lockedRes = await runDeliver("4821");
+    assert.equal(lockedRes.statusCode, 429);
+    assert.equal(lockedRes.body.reason, "OTP_ATTEMPTS_EXCEEDED");
+  } finally {
+    riderClient.getRiderById = originalGetRider;
+    Order.findOne = originalFindOne;
+  }
+});
