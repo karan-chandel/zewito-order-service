@@ -240,4 +240,15 @@ test("buildRoute and Haversine preserve 3-decimal distance (~3.5m = 0.003 km) ac
   assert.equal(route.distance, 0.003);
   assert.equal(legacyZeroOrder.deliveryInfo.distance, 0.003);
   assert.equal(legacyZeroOrder.deliveryPricing.distanceKm, 0.003);
+
+  const roadRouteOrder = {
+    restaurantId: legacyZeroOrder.restaurantId,
+    deliveryAddress: legacyZeroOrder.deliveryAddress,
+    route: { polyline: "mockPoly", distance: 0.45 },
+    deliveryInfo: { distance: 0.003 },
+    deliveryPricing: { distanceKm: 0.003 },
+  };
+  const preservedRoadRoute = buildRoute(roadRouteOrder);
+  assert.equal(preservedRoadRoute.distance, 0.45);
+  assert.equal(roadRouteOrder.deliveryInfo.distance, 0.003);
 });

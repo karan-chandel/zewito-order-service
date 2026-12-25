@@ -42,12 +42,13 @@ function encodePolyline(points = []) {
 }
 
 /**
- * Resolves a road-following OSRM encoded polyline with a deterministic 2-point fallback.
+ * Resolves a road-following OSRM route (encoded polyline + roadDistanceKm)
+ * with a deterministic 2-point polyline fallback.
  */
-async function resolveRoutePolyline(restCoords, custCoords) {
-  if (!restCoords || !custCoords) return "";
+async function resolveRouteDetails(restCoords, custCoords) {
+  if (!restCoords || !custCoords) return { polyline: "", roadDistanceKm: null };
   if (!isValidCoord(restCoords.lat, restCoords.lng) || !isValidCoord(custCoords.lat, custCoords.lng)) {
-    return "";
+    return { polyline: "", roadDistanceKm: null };
   }
   const fallback = encodePolyline([
     [restCoords.lat, restCoords.lng],
@@ -55,7 +56,7 @@ async function resolveRoutePolyline(restCoords, custCoords) {
   ]);
 
   if (process.env.ENABLE_OSRM_POLYLINE === "false" || process.env.NODE_ENV === "test") {
-    return fallback;
+    return { polyline: fallback, roadDistanceKm: null };
   }
 
   try {
@@ -64,15 +65,29 @@ async function resolveRoutePolyline(restCoords, custCoords) {
     const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
     if (res.ok) {
       const json = await res.json();
-      const geom = json?.routes?.[0]?.geometry;
+      const firstRoute = json?.routes?.[0];
+      const geom = firstRoute?.geometry;
+      const rawMeters = Number(firstRoute?.distance);
+      const roadDistanceKm =
+        Number.isFinite(rawMeters) && rawMeters > 0
+          ? Math.round((rawMeters / 1000) * 1000) / 1000
+          : null;
       if (typeof geom === "string" && geom.length > 0) {
-        return geom;
+        return { polyline: geom, roadDistanceKm };
       }
     }
   } catch {
     // Non-blocking fallback to 2-point encoded polyline
   }
-  return fallback;
+  return { polyline: fallback, roadDistanceKm: null };
+}
+
+/**
+ * Resolves a road-following OSRM encoded polyline with a deterministic 2-point fallback.
+ */
+async function resolveRoutePolyline(restCoords, custCoords) {
+  const { polyline } = await resolveRouteDetails(restCoords, custCoords);
+  return polyline;
 }
 
 function calculateDeliveryProgress(status) {
@@ -205,6 +220,12 @@ function buildRoute(orderObj) {
     ? haversineDistanceKm
     : Math.round(Number(rawStoredDistance) * 1000) / 1000;
 
+  const rawRouteDistance = Number(orderObj.route?.distance);
+  const routeDistance =
+    Number.isFinite(rawRouteDistance) && rawRouteDistance > 0
+      ? Math.round(rawRouteDistance * 1000) / 1000
+      : resolvedDistance;
+
   if (resolvedDistance !== null && Number.isFinite(resolvedDistance)) {
     if (orderObj.deliveryInfo && typeof orderObj.deliveryInfo === "object") {
       orderObj.deliveryInfo.distance = resolvedDistance;
@@ -226,7 +247,7 @@ function buildRoute(orderObj) {
       address: custAddress,
     },
     polyline: resolvedPolyline,
-    distance: resolvedDistance,
+    distance: routeDistance,
   };
 }
 
@@ -580,6 +601,7 @@ function validateCodOrderLimit({ paymentMethod, finalAmount, maxCodAmount } = {}
 module.exports = {
   roundCurrency,
   encodePolyline,
+  resolveRouteDetails,
   resolveRoutePolyline,
   calculateDeliveryProgress,
   parseDeliveryMinutes,

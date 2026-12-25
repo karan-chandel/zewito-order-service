@@ -43,6 +43,7 @@ const {
   buildOrderItems,
   calculateOrderTotals,
   normalizeOrderBillDetails,
+  resolveRouteDetails,
   resolveRoutePolyline,
   claimCouponAndBuildOfferSnapshot,
   releaseClaimedCoupon,
@@ -441,18 +442,20 @@ exports.createOrder = async (req, res, next) => {
       const rawRestLat = restAddress.geolocation?.latitude ?? restAddress.coordinates?.lat;
       const rawRestLng = restAddress.geolocation?.longitude ?? restAddress.coordinates?.lng;
       const hasValidRestCoords = isValidCoord(rawRestLat, rawRestLng);
-      const polyline =
+      const routeDetails =
         hasValidRestCoords && hasValidCustCoords
-          ? await resolveRoutePolyline(
+          ? await resolveRouteDetails(
               { lat: Number(rawRestLat), lng: Number(rawRestLng) },
               { lat: parsedCustLat, lng: parsedCustLng }
             )
-          : "";
+          : { polyline: "", roadDistanceKm: null };
+      const polyline = routeDetails.polyline;
 
       const resolvedDistanceKm =
         deliveryPricing?.distanceKm !== undefined && deliveryPricing?.distanceKm !== null
           ? deliveryPricing.distanceKm
           : initialDistanceKm;
+      const routeDistanceKm = routeDetails.roadDistanceKm ?? resolvedDistanceKm;
 
       const route = {
         restaurantLocation: {
@@ -466,7 +469,7 @@ exports.createOrder = async (req, res, next) => {
           address: `${deliveryAddress.addressLine1}, ${deliveryAddress.city || ""}`,
         },
         polyline,
-        distance: resolvedDistanceKm,
+        distance: routeDistanceKm,
       };
 
       // ── 6. Create Order in DB ────────────────────────────────────────────────
