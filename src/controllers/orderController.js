@@ -184,6 +184,7 @@ exports.createOrder = async (req, res, next) => {
 
     let cartUserId = req.user._id;
     let cart = await Cart.findOne({ userId: cartUserId });
+    let isRemoteCart = false;
     if ((!cart || !cart.items || cart.items.length === 0) && catalogClient.getUserCart) {
       let remoteCart = await catalogClient.getUserCart(cartUserId).catch(() => null);
       if ((!remoteCart || !remoteCart.items || remoteCart.items.length === 0) && req.tokenUserId && String(req.tokenUserId) !== String(cartUserId)) {
@@ -200,6 +201,7 @@ exports.createOrder = async (req, res, next) => {
       }
       if ((!cart || !cart.items || cart.items.length === 0) && remoteCart && Array.isArray(remoteCart.items) && remoteCart.items.length > 0) {
         cart = remoteCart;
+        isRemoteCart = true;
       }
     }
 
@@ -260,7 +262,7 @@ exports.createOrder = async (req, res, next) => {
       couponCode,
       userId: req.user._id,
       couponOptOut: Boolean(
-        req.body.couponOptOut || (sameRestaurantCart?.couponOptOut && !req.body.couponCode)
+        (req.body.couponOptOut ?? sameRestaurantCart?.couponOptOut) && !req.body.couponCode
       ),
       deliveryLocation: deliveryLocationPre,
     });
@@ -577,38 +579,46 @@ exports.createOrder = async (req, res, next) => {
     const expectedCartUpdatedAt = cart?.updatedAt
       ? new Date(cart.updatedAt)
       : null;
+    const validExpectedUpdatedAt =
+      expectedCartUpdatedAt && Number.isFinite(expectedCartUpdatedAt.getTime())
+        ? expectedCartUpdatedAt
+        : null;
     if (
       cart &&
-      expectedCartUpdatedAt &&
-      Number.isFinite(expectedCartUpdatedAt.getTime()) &&
       (!cart.restaurantId || String(cart.restaurantId) === String(restaurantId))
     ) {
-      const clearResult = await Cart.updateOne(
-        { userId: cartUserId, updatedAt: expectedCartUpdatedAt },
-        {
-          $set: {
-            items: [],
-            totalAmount: 0,
-            eligibleSubtotal: 0,
-            deliveryFee: 0,
-            baseDeliveryFee: 0,
-            deliverySubsidyAmount: 0,
-            deliverySubsidyBearer: "NONE",
-            rawTotal: 0,
-            roundOff: 0,
-            finalAmount: 0,
-            restaurantId: null,
-            coupon: null,
-            freebieItem: null,
-            couponOptOut: false,
-            offerEvaluation: { appliedOffer: null, nudge: null, upsellNudge: null },
-          },
+      let shouldClearRemote = isRemoteCart;
+      if (!isRemoteCart && validExpectedUpdatedAt) {
+        const clearResult = await Cart.updateOne(
+          { userId: cartUserId, updatedAt: validExpectedUpdatedAt },
+          {
+            $set: {
+              items: [],
+              totalAmount: 0,
+              eligibleSubtotal: 0,
+              deliveryFee: 0,
+              baseDeliveryFee: 0,
+              deliverySubsidyAmount: 0,
+              deliverySubsidyBearer: "NONE",
+              rawTotal: 0,
+              roundOff: 0,
+              finalAmount: 0,
+              restaurantId: null,
+              coupon: null,
+              freebieItem: null,
+              couponOptOut: false,
+              offerEvaluation: { appliedOffer: null, nudge: null, upsellNudge: null },
+            },
+          }
+        );
+        if (clearResult.modifiedCount === 0) {
+          console.info("[OrderController] Cart changed during checkout; preserving newer cart.");
+        } else {
+          shouldClearRemote = true;
         }
-      );
-      if (clearResult.modifiedCount === 0) {
-        console.info("[OrderController] Cart changed during checkout; preserving newer cart.");
-      } else if (catalogClient.clearUserCart) {
-        catalogClient.clearUserCart(cartUserId, expectedCartUpdatedAt).catch((err) =>
+      }
+      if (shouldClearRemote && catalogClient.clearUserCart) {
+        catalogClient.clearUserCart(cartUserId, validExpectedUpdatedAt).catch((err) =>
           console.warn("[OrderController] Distributed Catalog clearCart notice:", err.message)
         );
       }
@@ -1229,7 +1239,7 @@ exports.updateOrderStatus = async (req, res, next) => {
       confirmedJustSet = true;
     }
 
-    if (parsedEtaMinutes !== null && ['restaurant', 'admin'].includes(req.user.role)) {
+    if (parsedEtaMinutes !== null && ['restaurant', 'admin', 'super_admin'].includes(req.user.role)) {
       order.estimatedDeliveryMinutes = parsedEtaMinutes;
     } else if (order.estimatedDeliveryMinutes === undefined || order.estimatedDeliveryMinutes === null) {
       order.estimatedDeliveryMinutes = 30;
@@ -1439,11 +1449,24 @@ exports.updateOrderStatus = async (req, res, next) => {
       emitSocket(io, statusRooms, "order_status_changed", payload);
       emitSocket(io, statusRooms, "order_status_update", payload);
 
-      if (statusChanged && status === 'preparing') {
+      if (
+        statusChanged &&
+        ['confirmed', 'preparing'].includes(status) &&
+        !updatedOrder.riderId &&
+        process.env.ENABLE_EARLY_RIDER_DISPATCH !== 'false'
+      ) {
         try {
           const routeSnapshot = buildRoute(orderObj);
           const rLat = routeSnapshot?.restaurantLocation?.lat;
           const rLng = routeSnapshot?.restaurantLocation?.lng;
+          const cLat = routeSnapshot?.customerLocation?.lat;
+          const cLng = routeSnapshot?.customerLocation?.lng;
+          const tripDistanceKm =
+            rLat && rLng && cLat && cLng ? calculateDistance(rLat, rLng, cLat, cLng) : 2.0;
+          const estimatedEarning = calculateDeliveryEarnings(tripDistanceKm, updatedOrder.finalAmount);
+
+          let matchedRiders = [];
+          const distanceByRiderId = new Map();
           if (isValidCoord(rLat, rLng)) {
             const nearbyRiders = await logisticsClient
               .getNearbyRiders({ lat: rLat, lng: rLng, radiusKm: 5 })
@@ -1451,7 +1474,6 @@ exports.updateOrderStatus = async (req, res, next) => {
             const rejectedSet = new Set(
               (updatedOrder.rejectedByRiders || []).map((id) => String(id))
             );
-            const distanceByRiderId = new Map();
             const candidateRiderIds = [];
             for (const entry of nearbyRiders) {
               const rawId = entry?.riderId || entry?._id || entry?.id;
@@ -1466,7 +1488,7 @@ exports.updateOrderStatus = async (req, res, next) => {
             }
 
             if (candidateRiderIds.length > 0) {
-              const matchedRiders = await Rider.find({
+              matchedRiders = await Rider.find({
                 _id: { $in: candidateRiderIds },
                 isOnline: true,
                 isAvailable: true,
@@ -1475,63 +1497,88 @@ exports.updateOrderStatus = async (req, res, next) => {
               })
                 .select('_id')
                 .lean();
-
-              const cLat = routeSnapshot?.customerLocation?.lat;
-              const cLng = routeSnapshot?.customerLocation?.lng;
-              const tripDistanceKm =
-                rLat && rLng && cLat && cLng ? calculateDistance(rLat, rLng, cLat, cLng) : 2.0;
-              const estimatedEarning = calculateDeliveryEarnings(tripDistanceKm, updatedOrder.finalAmount);
-
-              for (const matchedRider of matchedRiders) {
-                const idStr = String(matchedRider._id);
-                io.to(`rider_${idStr}`).emit("order:preparing_alert", {
-                  _id: updatedOrder._id,
-                  resourceId: updatedOrder._id,
-                  orderId: updatedOrder.orderId,
-                  restaurantName: updatedOrder.restaurantId?.name || "Restaurant",
-                  restaurantAddress: routeSnapshot?.restaurantLocation?.address || "",
-                  customerAddress: routeSnapshot?.customerLocation?.address || "",
-                  pickupDistanceKm: distanceByRiderId.get(idStr) ?? 0,
-                  tripDistanceKm,
-                  estimatedEarning,
-                  estimatedDeliveryMinutes: updatedOrder.estimatedDeliveryMinutes ?? 30,
-                  canAccept: false,
-                  stage: "preparing",
-                  timestamp: new Date(),
-                });
-              }
             }
           }
+
+          const baseEarlyOffer = {
+            _id: updatedOrder._id,
+            resourceId: updatedOrder._id,
+            orderId: updatedOrder.orderId,
+            restaurantName: updatedOrder.restaurantId?.name || "Restaurant",
+            restaurantAddress: routeSnapshot?.restaurantLocation?.address || "",
+            customerAddress: routeSnapshot?.customerLocation?.address || "",
+            tripDistanceKm,
+            estimatedEarning,
+            estimatedDeliveryMinutes: updatedOrder.estimatedDeliveryMinutes ?? 30,
+            canAccept: true,
+            kitchenStatus: status,
+            stage: status,
+            expiresAt: new Date(Date.now() + 90000).toISOString(),
+            timestamp: new Date(),
+          };
+
+          if (matchedRiders.length > 0) {
+            for (const matchedRider of matchedRiders) {
+              const idStr = String(matchedRider._id);
+              const pickupDistanceKm = distanceByRiderId.get(idStr) ?? 0;
+              const riderOffer = { ...baseEarlyOffer, pickupDistanceKm };
+              io.to(`rider_${idStr}`).emit("order:preparing_alert", riderOffer);
+              io.to(`rider_${idStr}`).emit("order:offer:rider", riderOffer);
+            }
+          } else {
+            io.to("riders_room").emit("order:offer:rider", {
+              ...baseEarlyOffer,
+              pickupDistanceKm: 0,
+            });
+          }
         } catch (preAlertErr) {
-          console.warn("⚠️ [PreparingPreAlert] Non-blocking alert failed:", preAlertErr.message);
+          console.warn("⚠️ [EarlyDispatch] Non-blocking alert failed:", preAlertErr.message);
         }
       }
 
       if (status === 'ready_for_pickup') {
-        io.to("riders_room").emit("ready_for_pickup", payload);
-        io.to("riders_room").emit("order_status_changed", payload);
-        io.to("riders_room").emit("order_status_update", payload);
+        const assignedRiderRoom = riderRoomId ? `rider_${riderRoomId}` : null;
+        if (assignedRiderRoom) {
+          io.to(assignedRiderRoom).emit("ready_for_pickup", payload);
+          io.to(assignedRiderRoom).emit("order_status_changed", payload);
+          io.to(assignedRiderRoom).emit("order_status_update", payload);
+          if (restRoomId && orderObj.pickupOtp) {
+            io.to(`restaurant_${restRoomId}`).emit("order_pickup_otp_ready", {
+              orderId: updatedOrder.orderId,
+              orderMongoId: updatedOrder._id,
+              pickupOtp: orderObj.pickupOtp,
+              riderName: updatedOrder.riderId?.name || "Rider",
+              timestamp: new Date(),
+            });
+          }
+        } else {
+          io.to("riders_room").emit("ready_for_pickup", payload);
+          io.to("riders_room").emit("order_status_changed", payload);
+          io.to("riders_room").emit("order_status_update", payload);
 
-        const routeSnapshot = buildRoute(orderObj);
-        const rLat = routeSnapshot?.restaurantLocation?.lat;
-        const rLng = routeSnapshot?.restaurantLocation?.lng;
-        const cLat = routeSnapshot?.customerLocation?.lat;
-        const cLng = routeSnapshot?.customerLocation?.lng;
-        const tripDistanceKm =
-          rLat && rLng && cLat && cLng ? calculateDistance(rLat, rLng, cLat, cLng) : 2.0;
+          const routeSnapshot = buildRoute(orderObj);
+          const rLat = routeSnapshot?.restaurantLocation?.lat;
+          const rLng = routeSnapshot?.restaurantLocation?.lng;
+          const cLat = routeSnapshot?.customerLocation?.lat;
+          const cLng = routeSnapshot?.customerLocation?.lng;
+          const tripDistanceKm =
+            rLat && rLng && cLat && cLng ? calculateDistance(rLat, rLng, cLat, cLng) : 2.0;
 
-        io.to("riders_room").emit("order:offer:rider", {
-          _id: updatedOrder._id,
-          resourceId: updatedOrder._id,
-          orderId: updatedOrder.orderId,
-          restaurantName: updatedOrder.restaurantId?.name || "Restaurant",
-          restaurantAddress: routeSnapshot?.restaurantLocation?.address || "",
-          customerAddress: routeSnapshot?.customerLocation?.address || "",
-          pickupDistanceKm: 0,
-          tripDistanceKm,
-          estimatedEarning: calculateDeliveryEarnings(tripDistanceKm, updatedOrder.finalAmount),
-          expiresAt: new Date(Date.now() + 60000).toISOString(),
-        });
+          io.to("riders_room").emit("order:offer:rider", {
+            _id: updatedOrder._id,
+            resourceId: updatedOrder._id,
+            orderId: updatedOrder.orderId,
+            restaurantName: updatedOrder.restaurantId?.name || "Restaurant",
+            restaurantAddress: routeSnapshot?.restaurantLocation?.address || "",
+            customerAddress: routeSnapshot?.customerLocation?.address || "",
+            pickupDistanceKm: 0,
+            tripDistanceKm,
+            estimatedEarning: calculateDeliveryEarnings(tripDistanceKm, updatedOrder.finalAmount),
+            kitchenStatus: "ready_for_pickup",
+            canAccept: true,
+            expiresAt: new Date(Date.now() + 60000).toISOString(),
+          });
+        }
       }
 
       if (status === 'delivered' && custRoomId && updatedOrder.paymentMethod === 'cod') {
@@ -1668,6 +1715,7 @@ exports.cancelOrder = async (req, res, next) => {
 
       const cancelRooms = [
         `order_${order.orderId}`,
+        ...(order._id && String(order._id) !== String(order.orderId) ? [`order_${order._id}`] : []),
         `user_${(order.customerId?._id || order.customerId)?.toString()}`,
         `restaurant_${(order.restaurantId?._id || order.restaurantId)?.toString()}`,
         ...(order.riderId ? [`rider_${(order.riderId?._id || order.riderId)?.toString()}`] : [])
@@ -1827,6 +1875,9 @@ exports.assignRider = async (req, res, next) => {
       };
 
       io.to(`order_${order.orderId}`).emit('order_status_changed', payload);
+      if (order._id && String(order._id) !== String(order.orderId)) {
+        io.to(`order_${order._id}`).emit('order_status_changed', payload);
+      }
       io.to(`user_${order.customerId}`).emit('order_status_changed', payload);
       io.to(`restaurant_${order.restaurantId}`).emit('order_status_changed', {
         ...payload,
@@ -2040,6 +2091,7 @@ exports.updateRiderLocation = async (req, res, next) => {
 
       const rooms = [
         `order_${order.orderId}`,
+        ...(order._id && String(order._id) !== String(order.orderId) ? [`order_${order._id}`] : []),
         `user_${order.customerId}`,
         `restaurant_${order.restaurantId}`
       ];

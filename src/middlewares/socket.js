@@ -666,9 +666,13 @@ function initializeSocket(server) {
                 }
 
                 // Order room ko
-                if (data.orderId) {
-                    io.to(`order_${data.orderId}`).emit('order_status_changed', statusPayload);
-                    io.to(`order_${data.orderId}`).emit('order_status_update', statusPayload);
+                const orderRooms = new Set();
+                if (data.orderId) orderRooms.add(`order_${data.orderId}`);
+                if (targetOrder?.orderId) orderRooms.add(`order_${targetOrder.orderId}`);
+                if (targetOrder?._id) orderRooms.add(`order_${targetOrder._id}`);
+                for (const room of orderRooms) {
+                    io.to(room).emit('order_status_changed', statusPayload);
+                    io.to(room).emit('order_status_update', statusPayload);
                 }
 
                 // Rider ko

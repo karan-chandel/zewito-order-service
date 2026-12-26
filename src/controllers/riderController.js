@@ -18,8 +18,29 @@ function stripRiderOrderOtps(orderObj) {
 }
 
 const OTP_MAX_ATTEMPTS = 5;
-const OTP_LOCKOUT_MS = 10 * 60 * 1000;
+const OTP_LOCKOUT_MS = 5 * 60 * 1000;
+const LOCATION_MAX_AGE_MS = 10 * 60 * 1000;
 const otpFailureTracker = new Map();
+
+function buildOrderRooms(order, extraRooms = []) {
+  const rooms = [...extraRooms];
+  if (order?.orderId) rooms.push(`order_${order.orderId}`);
+  if (order?._id && String(order._id) !== String(order.orderId)) {
+    rooms.push(`order_${order._id}`);
+  }
+  return [...new Set(rooms.filter(Boolean))];
+}
+
+function isFreshLocation(loc, maxAgeMs = LOCATION_MAX_AGE_MS) {
+  if (!loc) return false;
+  const lat = Number(loc.lat);
+  const lng = Number(loc.lng);
+  if (!isValidCoord(lat, lng)) return false;
+  const rawTs = loc.updatedAt || loc.lastUpdated;
+  if (!rawTs) return false;
+  const ts = new Date(rawTs).getTime();
+  return Number.isFinite(ts) && Date.now() - ts <= maxAgeMs;
+}
 
 function checkOtpLockout(orderId, otpType) {
   const key = `${otpType}:${String(orderId)}`;
@@ -65,6 +86,21 @@ const {
 } = require('../utils/redisTracking');
 const path = require('path');
 const fs = require('fs');
+
+const getDispatchableOrderStatuses = () =>
+  process.env.ENABLE_EARLY_RIDER_DISPATCH === 'false'
+    ? ['ready_for_pickup']
+    : ['confirmed', 'preparing', 'ready_for_pickup'];
+
+const ACTIVE_RIDER_ORDER_STATUSES = [
+  'confirmed',
+  'preparing',
+  'ready_for_pickup',
+  'assigned_to_rider',
+  'picked_up',
+  'out_for_delivery',
+  'arrived_at_location',
+];
 
 // Helper to query order by either custom orderId string or Mongo _id
 const getOrderQuery = (id) => ({
@@ -451,7 +487,7 @@ exports.updateRiderAvailability = async (req, res, next) => {
     if (goingOfflineOrUnavailable) {
       const activeOrder = await Order.findOne({
         riderId: rider._id,
-        status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
+        status: { $in: ACTIVE_RIDER_ORDER_STATUSES }
       }).select('_id orderId').lean();
 
       if (activeOrder) {
@@ -605,10 +641,9 @@ exports.updateRiderLocation = async (req, res, next) => {
             timestamp: new Date()
           };
 
-          io.to(`order_${activeOrder.orderId}`).emit('rider_location_changed', trackingPayload);
-          if (activeOrder._id && activeOrder._id.toString() !== String(activeOrder.orderId)) {
-            io.to(`order_${activeOrder._id}`).emit('rider_location_changed', trackingPayload);
-          }
+          const orderRooms = buildOrderRooms(activeOrder);
+          emitSocket(io, orderRooms, 'rider_location_changed', trackingPayload);
+          emitSocket(io, orderRooms, 'rider_location_update', trackingPayload);
         }
 
         // Cache order tracking in Redis & Logistics tracking service
@@ -662,8 +697,9 @@ exports.getAvailableOrders = async (req, res, next) => {
       });
     }
 
+    const dispatchableStatuses = getDispatchableOrderStatuses();
     const availableOrders = await Order.find({
-      status: 'ready_for_pickup',
+      status: { $in: dispatchableStatuses },
       $or: [{ riderId: { $exists: false } }, { riderId: null }],
       rejectedByRiders: { $ne: rider._id },
     })
@@ -678,6 +714,8 @@ exports.getAvailableOrders = async (req, res, next) => {
 
       return {
         ...order,
+        kitchenStatus: order.status,
+        canPickupNow: order.status === 'ready_for_pickup',
         deliveryDistance,
         estimatedEarnings
       };
@@ -713,7 +751,7 @@ exports.acceptOrder = async (req, res, next) => {
     if (rider.currentOrder) {
       const hasRealActiveOrder = await Order.exists({
         riderId: rider._id,
-        status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
+        status: { $in: ACTIVE_RIDER_ORDER_STATUSES }
       });
       if (hasRealActiveOrder) {
         return res.status(409).json({
@@ -748,10 +786,11 @@ exports.acceptOrder = async (req, res, next) => {
       });
     }
 
-    if (existingOrder.status !== 'ready_for_pickup') {
+    const dispatchableStatuses = getDispatchableOrderStatuses();
+    if (!dispatchableStatuses.includes(existingOrder.status)) {
       return res.status(400).json({
         success: false,
-        message: 'Order is not ready for pickup'
+        message: 'Order is not open for rider assignment'
       });
     }
 
@@ -792,7 +831,7 @@ exports.acceptOrder = async (req, res, next) => {
       const existingLocalRider = await Rider.findById(rider._id).select('isAvailable currentOrder updatedAt').lean();
       const hasActiveOrder = await Order.exists({
         riderId: rider._id,
-        status: { $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'] }
+        status: { $in: ACTIVE_RIDER_ORDER_STATUSES }
       });
 
       if (hasActiveOrder) {
@@ -835,15 +874,18 @@ exports.acceptOrder = async (req, res, next) => {
       } else {
         // Heal only genuinely stale locks; block concurrent in-flight accept calls while currentOrder is null
         const staleCutoff = new Date(Date.now() - 15000);
-        const canHealLock =
-          Boolean(existingLocalRider.currentOrder) ||
-          (existingLocalRider.updatedAt && new Date(existingLocalRider.updatedAt) < staleCutoff);
-        if (canHealLock) {
+        const hasStaleOrderRef = Boolean(existingLocalRider.currentOrder);
+        const hasStaleLock =
+          existingLocalRider.isAvailable === false &&
+          !hasStaleOrderRef &&
+          Boolean(existingLocalRider.updatedAt && new Date(existingLocalRider.updatedAt) < staleCutoff);
+        if (hasStaleOrderRef || hasStaleLock) {
           claimedRider = await Rider.findOneAndUpdate(
             {
               _id: rider._id,
               isAvailable: existingLocalRider.isAvailable,
               currentOrder: existingLocalRider.currentOrder ?? null,
+              ...(hasStaleOrderRef ? {} : { updatedAt: existingLocalRider.updatedAt }),
             },
             { $set: { isAvailable: false, currentOrder: null } },
             { new: true }
@@ -859,18 +901,21 @@ exports.acceptOrder = async (req, res, next) => {
       }
     }
 
-    // Atomic conditional update prevents concurrent double-accept race conditions
+    // Atomic conditional update prevents concurrent double-accept race conditions.
+    // Keep kitchen preparing status (`confirmed` / `preparing`) until restaurant marks `ready_for_pickup`.
     const assignedAt = new Date();
+    const isAlreadyReadyForPickup = existingOrder.status === 'ready_for_pickup';
+    const nextOrderStatus = isAlreadyReadyForPickup ? 'assigned_to_rider' : existingOrder.status;
     const order = await Order.findOneAndUpdate(
       {
         _id: existingOrder._id,
-        status: 'ready_for_pickup',
+        status: { $in: dispatchableStatuses },
         $or: [{ riderId: { $exists: false } }, { riderId: null }]
       },
       {
         $set: {
           riderId: rider._id,
-          status: 'assigned_to_rider',
+          status: nextOrderStatus,
           'deliveryInfo.assignedAt': assignedAt,
           'deliveryInfo.estimatedDeliveryTime': estimatedDeliveryTime,
           'deliveryInfo.riderEarnings': effectiveEarnings,
@@ -882,9 +927,10 @@ exports.acceptOrder = async (req, res, next) => {
         },
         $push: {
           statusHistory: {
-            status: 'assigned_to_rider',
+            status: nextOrderStatus,
             timestamp: assignedAt,
-            updatedBy: rider._id
+            updatedBy: rider._id,
+            ...(isAlreadyReadyForPickup ? {} : { note: 'Rider assigned while kitchen prepares order' }),
           }
         }
       },
@@ -915,11 +961,10 @@ exports.acceptOrder = async (req, res, next) => {
 
     const io = req.app.get('io');
     if (io) {
-      const rooms = [
+      const rooms = buildOrderRooms(order, [
         order.restaurantId?._id ? `restaurant_${order.restaurantId._id}` : null,
         order.customerId?._id ? `user_${order.customerId._id}` : null,
-        `order_${order.orderId}`
-      ].filter(Boolean);
+      ]);
 
       emitSocket(io, rooms, 'order_assigned_to_rider', {
         orderId: order.orderId,
@@ -943,7 +988,7 @@ exports.acceptOrder = async (req, res, next) => {
         timestamp: new Date()
       });
 
-      if (order.restaurantId?._id) {
+      if (order.restaurantId?._id && isAlreadyReadyForPickup) {
         io.to(`restaurant_${order.restaurantId._id}`).emit('order_pickup_otp_ready', {
           orderId: order.orderId,
           orderMongoId: order._id,
@@ -994,9 +1039,7 @@ exports.getAcceptedOrders = async (req, res, next) => {
     const acceptedOrders = candidateRiderIds.length > 0
       ? await Order.find({
           riderId: { $in: candidateRiderIds },
-          status: {
-            $in: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location']
-          }
+          status: { $in: ACTIVE_RIDER_ORDER_STATUSES }
         })
           .populate('restaurantId', 'name address')
           .populate('customerId', 'name phone')
@@ -1016,11 +1059,11 @@ exports.getAcceptedOrders = async (req, res, next) => {
 
 // Shared helper for rider order transitions (`picked_up`, `out_for_delivery`, `arrived_at_location`, `delivered`, `failed`)
 const RIDER_ALLOWED_FROM = {
-  picked_up: ['assigned_to_rider'],
+  picked_up: ['ready_for_pickup', 'assigned_to_rider'],
   out_for_delivery: ['picked_up'],
   arrived_at_location: ['picked_up', 'out_for_delivery'],
   delivered: ['picked_up', 'out_for_delivery', 'arrived_at_location'],
-  failed: ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'],
+  failed: ['confirmed', 'preparing', 'ready_for_pickup', 'assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'],
 };
 
 /**
@@ -1119,9 +1162,14 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
 
   const allowedFromStatuses = RIDER_ALLOWED_FROM[targetStatus];
   if (!allowedFromStatuses.includes(existingOrder.status)) {
+    const kitchenBusy =
+      targetStatus === 'picked_up' && ['confirmed', 'preparing'].includes(existingOrder.status);
     return res.status(409).json({
       success: false,
-      message: `Cannot transition order from '${existingOrder.status}' to '${targetStatus}'`
+      ...(kitchenBusy ? { reason: 'ORDER_STILL_PREPARING' } : {}),
+      message: kitchenBusy
+        ? 'Order is still being prepared by the restaurant. Wait until the restaurant marks it Ready for Pickup.'
+        : `Cannot transition order from '${existingOrder.status}' to '${targetStatus}'`
     });
   }
 
@@ -1173,7 +1221,12 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
     });
   }
 
-  if (targetStatus === 'arrived_at_location' && !isAdmin) {
+  const shouldEnforceArrivalGeofence =
+    !isAdmin &&
+    (targetStatus === 'arrived_at_location' ||
+      (targetStatus === 'delivered' && existingOrder.status !== 'arrived_at_location'));
+
+  if (shouldEnforceArrivalGeofence) {
     const custLat =
       existingOrder.deliveryAddress?.coordinates?.lat ??
       existingOrder.deliveryAddress?.latitude ??
@@ -1186,25 +1239,40 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
     let riderCheckLat = effectiveLat !== undefined ? Number(effectiveLat) : null;
     let riderCheckLng = effectiveLng !== undefined ? Number(effectiveLng) : null;
     let riderAccuracy = normalizeAccuracyMeters(req.body?.accuracyMeters ?? req.body?.accuracy);
+    let sawStaleLocation = false;
 
     if (!isValidCoord(riderCheckLat, riderCheckLng)) {
       const [cachedOrderLoc, cachedRiderLoc] = await Promise.all([
         getCachedOrderTracking(existingOrder.orderId).catch(() => null),
         getCachedRiderPosition(String(rider._id)).catch(() => null),
       ]);
-      const fallbackLoc =
-        (cachedRiderLoc && isValidCoord(Number(cachedRiderLoc.lat), Number(cachedRiderLoc.lng)) && cachedRiderLoc) ||
-        (cachedOrderLoc && isValidCoord(Number(cachedOrderLoc.lat), Number(cachedOrderLoc.lng)) && cachedOrderLoc) ||
-        (existingOrder.riderLocation && isValidCoord(Number(existingOrder.riderLocation.lat), Number(existingOrder.riderLocation.lng)) && existingOrder.riderLocation) ||
-        (rider.currentLocation && isValidCoord(Number(rider.currentLocation.lat), Number(rider.currentLocation.lng)) && rider.currentLocation) ||
-        null;
-      if (fallbackLoc) {
+      const candidates = [cachedRiderLoc, cachedOrderLoc, existingOrder.riderLocation, rider.currentLocation];
+      const fallbackLoc = candidates.find((loc) => isFreshLocation(loc)) || null;
+      if (!fallbackLoc) {
+        sawStaleLocation = candidates.some(
+          (loc) => loc && isValidCoord(Number(loc.lat), Number(loc.lng))
+        );
+      } else {
         riderCheckLat = Number(fallbackLoc.lat);
         riderCheckLng = Number(fallbackLoc.lng);
         if (riderAccuracy === null && fallbackLoc.accuracyMeters !== undefined) {
           riderAccuracy = normalizeAccuracyMeters(fallbackLoc.accuracyMeters);
         }
       }
+    }
+
+    if (
+      process.env.ENABLE_ARRIVAL_GEOFENCE !== 'false' &&
+      isValidCoord(Number(custLat), Number(custLng)) &&
+      !isValidCoord(riderCheckLat, riderCheckLng)
+    ) {
+      return res.status(400).json({
+        success: false,
+        reason: sawStaleLocation ? 'GPS_LOCATION_STALE' : 'ARRIVAL_LOCATION_REQUIRED',
+        message: sawStaleLocation
+          ? 'Your cached GPS location is older than 10 minutes. Enable GPS and retry near the customer drop-off.'
+          : 'Live GPS coordinates are required to verify you are within the customer arrival geofence.',
+      });
     }
 
     const geofenceCheck = evaluateArrivalGeofence({
@@ -1408,13 +1476,15 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
       'earnings.weekly': earnings,
       'earnings.monthly': earnings
     };
-  } else if (targetStatus === 'failed' && targetRiderId) {
-    riderSyncPayload.isAvailable = true;
-    riderSyncPayload.currentOrder = null;
-    riderSyncPayload.incrementCancelledDeliveries = 1;
+  } else if (targetStatus === 'failed') {
+    if (targetRiderId) {
+      riderSyncPayload.isAvailable = true;
+      riderSyncPayload.currentOrder = null;
+      riderSyncPayload.incrementCancelledDeliveries = 1;
 
-    localRiderUpdate.$set = { isAvailable: true, currentOrder: null };
-    localRiderUpdate.$inc = { cancelledDeliveries: 1 };
+      localRiderUpdate.$set = { isAvailable: true, currentOrder: null };
+      localRiderUpdate.$inc = { cancelledDeliveries: 1 };
+    }
     const couponToRelease = existingOrder.appliedOfferId || existingOrder.coupon?.couponId;
     if (couponToRelease) {
       await releaseClaimedCoupon(couponToRelease);
@@ -1439,11 +1509,10 @@ async function applyRiderOrderTransition({ req, res, next, status, statusOverrid
     const effectiveRiderName = isAdmin
       ? (claimedOrder.riderId?.name || 'Admin')
       : rider.name;
-    const rooms = [
+    const rooms = buildOrderRooms(order, [
       custId ? `user_${custId}` : null,
       order.restaurantId?._id ? `restaurant_${order.restaurantId._id}` : null,
-      `order_${order.orderId}`
-    ].filter(Boolean);
+    ]);
 
     emitSocket(io, rooms, 'order_delivery_status_updated', {
       orderId: order.orderId,
@@ -1579,7 +1648,7 @@ exports.updateOrderStatusByRider = async (req, res, next) => {
 // ✅ Get Current Assigned Orders
 exports.getCurrentOrders = async (req, res, next) => {
   try {
-    const ACTIVE_STATUSES = ['assigned_to_rider', 'picked_up', 'out_for_delivery', 'arrived_at_location'];
+    const ACTIVE_STATUSES = ACTIVE_RIDER_ORDER_STATUSES;
     const { resolvedRider, candidateRiderIds } = await resolveCandidateRiderIds(req);
 
     let currentOrders = candidateRiderIds.length > 0

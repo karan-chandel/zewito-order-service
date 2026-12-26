@@ -12,8 +12,8 @@ router.get("/:orderId/pickup-otp", requireRole(["restaurant"]), orderController.
 router.post("/:orderId/pickup-otp/regenerate", requireRole(["restaurant"]), orderController.regeneratePickupOtp);
 router.get("/:orderId", requireRole(["restaurant"]), orderController.getOrderById);
 router.route("/:orderId/status")
-  .patch(requireRole(["restaurant"]), orderController.updateOrderStatus)
-  .put(requireRole(["restaurant"]), orderController.updateOrderStatus);
+  .patch(requireRole(["restaurant", "admin", "super_admin"]), orderController.updateOrderStatus)
+  .put(requireRole(["restaurant", "admin", "super_admin"]), orderController.updateOrderStatus);
 
 router.route("/:orderId/assign-rider")
   .patch(requireRole(["restaurant"]), orderController.assignRider)

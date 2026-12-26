@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Order = require("../models/Order");
 const Rider = require("../models/Rider");
 const riderClient = require("../utils/riderClient");
@@ -35,6 +36,7 @@ const BATCH_LIMIT = 50;
 
 let schedulerTimer = null;
 let sweepInFlight = false;
+let reconcileInFlight = false;
 
 function emitRooms(io, rooms, event, payload) {
   if (!io) return;
@@ -323,7 +325,36 @@ async function sweepOrderLifecycle({ io = null, now = new Date(), deps = {} } = 
       }
     }
 
-    const pendingLedgerOrders = await Order.find({
+    return {
+      skipped: false,
+      remindedCount,
+      autoCancelledCount,
+      overdueNotifiedCount,
+    };
+  } finally {
+    sweepInFlight = false;
+  }
+}
+
+/**
+ * Reconciles delivered COD or fallback-payout orders whose ledger sync to zewito-logistics-service failed earlier.
+ */
+async function reconcilePendingCodLedgerOrders({ limit = 10, deps = {} } = {}) {
+  if (reconcileInFlight) {
+    return { skipped: true, reconciledCount: 0 };
+  }
+
+  const OrderModel = deps.Order || Order;
+  const logisticsSvc = deps.logisticsClient || logisticsClient;
+
+  // Never block unit tests or offline runners against an unconnected Mongoose model
+  if (!deps.Order && mongoose.connection.readyState !== 1) {
+    return { skipped: true, reconciledCount: 0 };
+  }
+
+  reconcileInFlight = true;
+  try {
+    let query = OrderModel.find({
       status: "delivered",
       $or: [
         { "deliveryInfo.payoutSource": "local-fallback" },
@@ -332,43 +363,51 @@ async function sweepOrderLifecycle({ io = null, now = new Date(), deps = {} } = 
           "deliveryInfo.codLedgerSynced": false,
         },
       ],
-    })
-      .select("_id orderId riderId restaurantId deliveryAddress deliveryInfo route subtotal deliveryFee finalAmount paymentMethod createdAt deliveredAt")
-      .populate("riderId", "_id name phone vehicleType")
-      .sort({ deliveredAt: -1 })
-      .limit(10);
+    }).select(
+      "_id orderId riderId restaurantId deliveryAddress deliveryInfo route subtotal deliveryFee finalAmount paymentMethod createdAt deliveredAt"
+    );
+    if (typeof query.populate === "function") {
+      query = query.populate("riderId", "_id name phone vehicleType");
+    }
+    if (typeof query.sort === "function") {
+      query = query.sort({ deliveredAt: -1 });
+    }
+    const pendingLedgerOrders = await query.limit(limit);
 
-    let ledgerReconciledCount = 0;
-    for (const staleOrder of pendingLedgerOrders) {
+    let reconciledCount = 0;
+    for (const staleOrder of pendingLedgerOrders || []) {
       if (!staleOrder.riderId) continue;
-      const syncResult = await logisticsClient.processOrderDeliveryPayout(staleOrder, staleOrder.riderId).catch(() => null);
+      const syncResult = await logisticsSvc
+        .processOrderDeliveryPayout(staleOrder, staleOrder.riderId)
+        .catch(() => null);
       if (syncResult && syncResult.source === "zewito-logistics-service") {
         const isCod = ["cod", "cash_on_delivery", "cash"].includes(
           String(staleOrder.paymentMethod || "").toLowerCase()
         );
-        await Order.updateOne(
+        await OrderModel.updateOne(
           { _id: staleOrder._id },
           {
             $set: {
               "deliveryInfo.payoutSource": syncResult.source,
               "deliveryInfo.riderEarnings": syncResult.totalPayout,
-              ...(isCod ? { "deliveryInfo.codLedgerSynced": Boolean(syncResult.codLedgerSynced) } : {}),
+              ...(isCod
+                ? {
+                    "deliveryInfo.codLedgerSynced":
+                      syncResult.codLedgerSynced !== undefined
+                        ? Boolean(syncResult.codLedgerSynced)
+                        : true,
+                  }
+                : {}),
             },
           }
         ).catch(() => {});
-        ledgerReconciledCount += 1;
+        reconciledCount += 1;
       }
     }
 
-    return {
-      skipped: false,
-      remindedCount,
-      autoCancelledCount,
-      overdueNotifiedCount,
-      ledgerReconciledCount,
-    };
+    return { skipped: false, reconciledCount };
   } finally {
-    sweepInFlight = false;
+    reconcileInFlight = false;
   }
 }
 
@@ -376,9 +415,14 @@ function startOrderLifecycleScheduler(io = null, intervalMs = 60000) {
   if (schedulerTimer) return schedulerTimer;
 
   const runSweep = () =>
-    sweepOrderLifecycle({ io }).catch((err) =>
-      console.warn("[OrderLifecycle] Scheduled sweep warning:", err.message)
-    );
+    Promise.all([
+      sweepOrderLifecycle({ io }).catch((err) =>
+        console.warn("[OrderLifecycle] Scheduled sweep warning:", err.message)
+      ),
+      reconcilePendingCodLedgerOrders().catch((err) =>
+        console.warn("[OrderLifecycle] COD ledger reconciliation warning:", err.message)
+      ),
+    ]);
 
   runSweep();
   schedulerTimer = setInterval(runSweep, intervalMs);
@@ -401,6 +445,7 @@ module.exports = {
   PREP_OVERDUE_GRACE_MINUTES,
   buildPrepOverdueCondition,
   sweepOrderLifecycle,
+  reconcilePendingCodLedgerOrders,
   startOrderLifecycleScheduler,
   stopOrderLifecycleScheduler,
 };

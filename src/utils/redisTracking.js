@@ -13,7 +13,12 @@ let subClient = null;
 let isRedisReady = false;
 let hasLoggedOffline = false;
 
-if (REDIS_URL && REDIS_URL.trim() !== "") {
+const isTestEnv =
+  process.env.NODE_ENV === "test" ||
+  Boolean(process.env.NODE_TEST_CONTEXT) ||
+  process.argv.some((arg) => /\.test\.js$/i.test(arg));
+
+if (REDIS_URL && REDIS_URL.trim() !== "" && (!isTestEnv || process.env.ENABLE_REDIS_IN_TESTS === "true")) {
   try {
     const redisOptions = {
       maxRetriesPerRequest: 1,
@@ -356,6 +361,9 @@ function setupTrackingSubscriber(io) {
         if (!orderId) return;
 
         const targetRooms = [`order_${orderId}`];
+        if (payload.orderMongoId && String(payload.orderMongoId) !== String(orderId)) {
+          targetRooms.push(`order_${payload.orderMongoId}`);
+        }
         if (payload.customerId) targetRooms.push(`user_${payload.customerId}`);
         if (payload.restaurantId) targetRooms.push(`restaurant_${payload.restaurantId}`);
 

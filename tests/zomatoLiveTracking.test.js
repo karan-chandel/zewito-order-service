@@ -27,12 +27,24 @@ test("computeLiveTrackingSnapshot switches from restaurant leg to rider->custome
     route: { distance: 0.65, polyline: "restPoly", restaurantLocation, customerLocation },
     restaurantLocation,
     customerLocation,
-    currentRiderLocation: riderLocation,
+    currentRiderLocation: null,
     estimatedDeliveryMinutes: 25,
   });
   assert.equal(prePickup.legType, "RESTAURANT_TO_CUSTOMER");
   assert.equal(prePickup.distanceLabel, "650 m");
   assert.equal(prePickup.polyline, "restPoly");
+
+  const earlyAssigned = computeLiveTrackingSnapshot({
+    status: "preparing",
+    route: { distance: 0.65, polyline: "restPoly", restaurantLocation, customerLocation },
+    restaurantLocation,
+    customerLocation,
+    currentRiderLocation: riderLocation,
+    liveRoadRoute: { polyline: "riderToRestPoly", roadDistanceKm: 0.32, durationMinutes: 2 },
+  });
+  assert.equal(earlyAssigned.legType, "RIDER_TO_RESTAURANT");
+  assert.equal(earlyAssigned.polyline, "riderToRestPoly");
+  assert.equal(earlyAssigned.distanceLabel, "320 m");
 
   const inTransit = computeLiveTrackingSnapshot({
     status: "out_for_delivery",

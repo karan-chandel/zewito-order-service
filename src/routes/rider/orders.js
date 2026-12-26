@@ -6,23 +6,14 @@ const { auth, requireRole } = require('../../middlewares/auth');
 router.use(auth);
 
 const riderRoles = requireRole(['rider', 'admin', 'super_admin']);
-const RIDER_TRANSITION_STATUSES = new Set([
-  'picked_up',
-  'out_for_delivery',
-  'arrived_at_location',
-  'delivered',
-  'failed',
-]);
-const allowRestaurantStatusFallthrough = (req, res, next) => {
-  const role = req.user?.role;
+const allowStatusFallthrough = (req, res, next) => {
+  const role = req.admin?.role || req.user?.role;
+  const isDedicatedRiderMount = String(req.baseUrl || '').endsWith('/rider/orders');
   if (role === 'restaurant') {
     return next('router');
   }
-  if (role === 'admin' || role === 'super_admin') {
-    const requestedStatus = String(req.body?.status || '').toLowerCase().trim();
-    if (!requestedStatus || !RIDER_TRANSITION_STATUSES.has(requestedStatus)) {
-      return next('router');
-    }
+  if (!isDedicatedRiderMount && (role === 'admin' || role === 'super_admin')) {
+    return next('router');
   }
   return next();
 };
@@ -37,7 +28,7 @@ router.post('/:orderId/deliver', riderRoles, riderController.deliverOrderWithOtp
 router.get('/accepted', riderRoles, riderController.getAcceptedOrders);
 router.get('/current', riderRoles, riderController.getCurrentOrders);
 router.route('/:orderId/status')
-  .put(allowRestaurantStatusFallthrough, riderRoles, riderController.updateOrderStatusByRider)
-  .patch(allowRestaurantStatusFallthrough, riderRoles, riderController.updateOrderStatusByRider);
+  .put(allowStatusFallthrough, riderRoles, riderController.updateOrderStatusByRider)
+  .patch(allowStatusFallthrough, riderRoles, riderController.updateOrderStatusByRider);
 
 module.exports = router;

@@ -321,13 +321,16 @@ const localValidateCart = async ({
 
       let found = null;
       let foundGroup = null;
-      for (const group of menuItem.addonGroups || []) {
+      let foundGroupIdx = -1;
+      for (let gIdx = 0; gIdx < (menuItem.addonGroups || []).length; gIdx += 1) {
+        const group = menuItem.addonGroups[gIdx];
         const match = group.items?.find(
           (i) => String(i.name || "").trim().toLowerCase() === addonLower
         );
         if (match) {
           found = match;
           foundGroup = group;
+          foundGroupIdx = gIdx;
           break;
         }
       }
@@ -340,7 +343,8 @@ const localValidateCart = async ({
         };
       }
       const groupTitle = String(foundGroup?.title || "Addon Group");
-      const nextCount = (groupSelectionCounts.get(groupTitle) || 0) + 1;
+      const groupKey = String(foundGroup?._id || `${groupTitle}:${foundGroupIdx}`);
+      const nextCount = (groupSelectionCounts.get(groupKey) || 0) + 1;
       if (foundGroup?.multiple === false && nextCount > 1) {
         return {
           success: true,
@@ -349,18 +353,21 @@ const localValidateCart = async ({
           message: `Only 1 selection is allowed in "${groupTitle}" for "${menuItem.name}"`,
         };
       }
-      groupSelectionCounts.set(groupTitle, nextCount);
+      groupSelectionCounts.set(groupKey, nextCount);
       unitPrice += found.price;
       modifierSnapshots.push({ name: found.name, price: found.price });
     }
 
-    for (const group of menuItem.addonGroups || []) {
-      if (group?.isRequired && !groupSelectionCounts.has(String(group.title || "Addon Group"))) {
+    for (let gIdx = 0; gIdx < (menuItem.addonGroups || []).length; gIdx += 1) {
+      const group = menuItem.addonGroups[gIdx];
+      const groupTitle = String(group?.title || "Addon Group");
+      const groupKey = String(group?._id || `${groupTitle}:${gIdx}`);
+      if (group?.isRequired && !groupSelectionCounts.has(groupKey)) {
         return {
           success: true,
           isValid: false,
           reason: "REQUIRED_ADDON_MISSING",
-          message: `Please select a required option in "${group.title || "Add-on"}" for "${menuItem.name}"`,
+          message: `Please select a required option in "${group?.title || "Add-on"}" for "${menuItem.name}"`,
         };
       }
     }
@@ -683,15 +690,22 @@ const validateCart = async ({
           : Array.isArray(item.addons)
             ? item.addons
             : [];
+      const seenRemoteAddonKeys = new Set();
+      const dedupedAddonNames = [];
+      for (const rawAddon of rawAddonList) {
+        const trimmed = String(typeof rawAddon === "string" ? rawAddon : rawAddon?.name || rawAddon?.title || rawAddon?.label || "").trim();
+        if (!trimmed) continue;
+        const lower = trimmed.toLowerCase();
+        if (seenRemoteAddonKeys.has(lower)) continue;
+        seenRemoteAddonKeys.add(lower);
+        dedupedAddonNames.push(trimmed);
+      }
       return {
         itemId: item.itemId || item.menuItemId || item._id,
         quantity: item.quantity,
         variantName: typeof resolvedVarName === "string" ? resolvedVarName.trim() : undefined,
         variantId: item.variantId || (varInput && typeof varInput === "object" ? varInput._id || varInput.id : undefined),
-        addonNames: rawAddonList
-          .map((a) => (typeof a === "string" ? a : a?.name || a?.title || a?.label || ""))
-          .map((s) => String(s).trim())
-          .filter(Boolean),
+        addonNames: dedupedAddonNames,
         specialInstructions: item.specialInstructions || "",
       };
     });

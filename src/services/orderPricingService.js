@@ -129,7 +129,7 @@ function computeLiveTrackingSnapshot({
   const hasCust = Boolean(custPoint && isValidCoord(Number(custPoint.lat), Number(custPoint.lng)));
 
   const isInTransit = ["picked_up", "out_for_delivery", "arrived_at_location"].includes(normalizedStatus);
-  const isAssignedToPickup = normalizedStatus === "assigned_to_rider";
+  const isAssignedToPickup = ["assigned_to_rider", "ready_for_pickup", "preparing", "confirmed"].includes(normalizedStatus);
 
   let legType = "RESTAURANT_TO_CUSTOMER";
   let origin = hasRest ? { lat: Number(restPoint.lat), lng: Number(restPoint.lng) } : null;

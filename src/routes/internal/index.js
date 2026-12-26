@@ -196,6 +196,7 @@ router.post("/rider-sync", async (req, res, next) => {
               order.customerId ? `user_${order.customerId}` : null,
               order.restaurantId ? `restaurant_${order.restaurantId}` : null,
               `order_${order.orderId}`,
+              order._id && String(order._id) !== String(order.orderId) ? `order_${order._id}` : null,
             ].filter(Boolean);
             io.to(targetRooms).emit("rider_location_update", locPayload);
             io.to(targetRooms).emit("rider_location_changed", locPayload);
@@ -363,8 +364,12 @@ router.post("/restaurant-sync", async (req, res, next) => {
         ...(Array.isArray(images) && images.length > 0 ? { images } : {}),
         ...(typeof isOpen === "boolean" ? { isOpen } : {}),
         ...(typeof isActive === "boolean" ? { isActive } : {}),
-        ...(deliveryTime !== undefined && deliveryTime !== null && Number.isFinite(parseInt(String(deliveryTime), 10))
-          ? { deliveryTime: parseInt(String(deliveryTime), 10) }
+        ...(deliveryTime !== undefined && deliveryTime !== null
+          ? (() => {
+              const numMatch = String(deliveryTime).match(/\d+/);
+              const parsedMins = numMatch ? parseInt(numMatch[0], 10) : NaN;
+              return Number.isFinite(parsedMins) && parsedMins > 0 ? { deliveryTime: parsedMins } : {};
+            })()
           : {}),
         ...(minOrderAmount !== undefined ? { minOrderAmount: Number(minOrderAmount) } : {}),
         ...(deliveryFee !== undefined ? { deliveryFee: Number(deliveryFee) } : {}),
@@ -788,7 +793,17 @@ router.get("/rider/:riderId/active-order", async (req, res, next) => {
 
     const activeOrder = await Order.findOne({
       riderId,
-      status: { $in: ["assigned_to_rider", "picked_up", "out_for_delivery", "arrived_at_location"] },
+      status: {
+        $in: [
+          "confirmed",
+          "preparing",
+          "ready_for_pickup",
+          "assigned_to_rider",
+          "picked_up",
+          "out_for_delivery",
+          "arrived_at_location",
+        ],
+      },
     })
       .select("_id orderId status")
       .lean();
